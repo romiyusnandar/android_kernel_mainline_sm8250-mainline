@@ -23,6 +23,8 @@
 #define IMX355_MODE_STANDBY		0x00
 #define IMX355_MODE_STREAMING		0x01
 
+#define IMX355_REG_RESET		CCI_REG8(0x0103)
+
 /* Chip ID */
 #define IMX355_REG_CHIP_ID		CCI_REG16(0x0016)
 #define IMX355_CHIP_ID			0x0355
@@ -814,6 +816,15 @@ static int imx355_start_streaming(struct imx355 *imx355)
 	u64 link_bitrate;
 	u8 binning_mode;
 	int ret = 0;
+
+	ret = cci_write(imx355->regmap, IMX355_REG_RESET, 0x01, NULL);
+	if (ret) {
+		dev_err(imx355->dev, "%s failed to reset sensor\n", __func__);
+		return ret;
+	}
+
+	/* 12ms is required from poweron to standby */
+	fsleep(12000);
 
 	/* Global Setting */
 	cci_multi_reg_write(imx355->regmap, imx355_global_regs,
