@@ -15,3 +15,5 @@ config MHI_BUS_LOOPBACK
 
 	  To compile this driver as a module, choose M here. The module
 	  will be called mhi_loopback.
+
+source "drivers/bus/mhi/host/clients/sahara/Kconfig"
