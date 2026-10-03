@@ -5,6 +5,7 @@
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/regulator/consumer.h>
 
@@ -24,6 +25,9 @@ struct ams667xx01 {
 	const struct panel_desc *desc;
 	struct regulator_bulk_data supplies[2];
 	struct gpio_desc *reset_gpio;
+	struct mutex lock;
+	bool prepared;
+	bool dimming;
 };
 
 struct panel_desc {
@@ -168,7 +172,7 @@ static int alioth_init_sequence(struct ams667xx01 *ctx)
 	mipi_dsi_msleep(&dsi_ctx, 90);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0x5a, 0x5a);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb0, 0x06);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb7, 0x20);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb7, 0x10);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb0, 0x05);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb7, 0x93);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
@@ -264,6 +268,8 @@ static int ams667xx01_prepare(struct drm_panel *panel)
 	struct drm_dsc_picture_parameter_set pps;
 	int ret;
 
+	guard(mutex)(&ctx->lock);
+
 	ret = regulator_bulk_enable(ARRAY_SIZE(ctx->supplies), ctx->supplies);
 	if (ret < 0) {
 		dev_err(dev, "Failed to enable regulators: %d\n", ret);
@@ -295,6 +301,9 @@ static int ams667xx01_prepare(struct drm_panel *panel)
 	}
 
 	msleep(28);
+
+	ctx->dimming = false;
+	ctx->prepared = true;
 
 	return 0;
 }
@@ -355,6 +364,9 @@ static int ams667xx01_unprepare(struct drm_panel *panel)
 {
 	struct ams667xx01 *ctx = to_ams667xx01(panel);
 
+	guard(mutex)(&ctx->lock);
+
+	ctx->prepared = false;
 	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
 	regulator_bulk_disable(ARRAY_SIZE(ctx->supplies), ctx->supplies);
 
@@ -401,18 +413,28 @@ static const struct drm_panel_funcs ams667xx01_panel_funcs = {
 static int ams667xx01_bl_update_status(struct backlight_device *bl)
 {
 	struct mipi_dsi_device *dsi = bl_get_data(bl);
+	struct ams667xx01 *ctx = mipi_dsi_get_drvdata(dsi);
 	u16 brightness = backlight_get_brightness(bl);
 	int ret;
+
+	guard(mutex)(&ctx->lock);
+
+	if (!ctx->prepared)
+		return 0;
 
 	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 
 	ret = mipi_dsi_dcs_set_display_brightness_large(dsi, brightness);
-	if (ret < 0)
-		return ret;
+	if (ret >= 0 && brightness && !ctx->dimming) {
+		ret = mipi_dsi_dcs_write(dsi, MIPI_DCS_WRITE_CONTROL_DISPLAY,
+					 (u8[]){ 0x28 }, 1);
+		if (ret >= 0)
+			ctx->dimming = true;
+	}
 
 	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
 
-	return 0;
+	return ret < 0 ? ret : 0;
 }
 
 static const struct backlight_ops ams667xx01_bl_ops = {
@@ -460,6 +482,10 @@ static int ams667xx01_probe(struct mipi_dsi_device *dsi)
 	ctx->desc = of_device_get_match_data(dev);
 	if (!ctx->desc)
 		return -ENODEV;
+
+	ret = devm_mutex_init(dev, &ctx->lock);
+	if (ret)
+		return ret;
 
 	ctx->dsi = dsi;
 	mipi_dsi_set_drvdata(dsi, ctx);
