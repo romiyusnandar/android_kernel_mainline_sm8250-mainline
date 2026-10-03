@@ -17,6 +17,8 @@
 
 /* SOC */
 #define BATT_MONOTONIC_SOC		0x009
+#define MSOC_FULL			0xff
+#define MSOC_READ_TRIES			5
 
 /* BATT */
 #define PARAM_ADDR_BATT_TEMP		0x150
@@ -86,13 +88,8 @@ struct qcom_fg_chip {
 	unsigned int base;
 	struct regmap *regmap;
 	const struct qcom_fg_ops *ops;
-	struct notifier_block nb;
 
 	struct power_supply *batt_psy;
-	struct power_supply_battery_info *batt_info;
-	struct power_supply *chg_psy;
-	int status;
-	struct delayed_work status_changed_work;
 
 	struct completion sram_access_granted;
 	struct completion sram_access_revoked;
@@ -487,19 +484,28 @@ out:
 static int qcom_fg_get_capacity(struct qcom_fg_chip *chip, int *val)
 {
 	u8 cap[2];
-	int ret;
+	int i, ret;
 
-	ret = qcom_fg_read(chip, cap, BATT_MONOTONIC_SOC, 2);
-	if (ret) {
-		dev_err(chip->dev, "Failed to read capacity: %d", ret);
-		return ret;
+	for (i = 0; i < MSOC_READ_TRIES; i++) {
+		ret = qcom_fg_read(chip, cap, BATT_MONOTONIC_SOC, 2);
+		if (ret) {
+			dev_err(chip->dev, "Failed to read capacity: %d", ret);
+			return ret;
+		}
+
+		if (cap[0] == cap[1])
+			break;
 	}
 
-	if (cap[0] != cap[1]) {
-		cap[0] = cap[0] < cap[1] ? cap[0] : cap[1];
-	}
+	if (cap[0] != cap[1])
+		return -EAGAIN;
 
-	*val = DIV_ROUND_CLOSEST((cap[0] - 1) * 98, 0xff - 2) + 1;
+	if (cap[0] == 0)
+		*val = 0;
+	else if (cap[0] == MSOC_FULL)
+		*val = 100;
+	else
+		*val = DIV_ROUND_CLOSEST((cap[0] - 1) * 98, MSOC_FULL - 2) + 1;
 
 	return 0;
 }
@@ -858,9 +864,6 @@ static enum power_supply_property qcom_fg_props[] = {
 	POWER_SUPPLY_PROP_CAPACITY,
 	POWER_SUPPLY_PROP_CURRENT_NOW,
 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
-	POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN,
-	POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN,
-	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
 	POWER_SUPPLY_PROP_PRESENT,
 	POWER_SUPPLY_PROP_TEMP,
 	POWER_SUPPLY_PROP_TEMP_MIN,
@@ -869,50 +872,70 @@ static enum power_supply_property qcom_fg_props[] = {
 	POWER_SUPPLY_PROP_TEMP_ALERT_MAX,
 };
 
+static int qcom_fg_get_battery_current(struct qcom_fg_chip *chip, int *val)
+{
+	int ret;
+
+	ret = chip->ops->get_current(chip, val);
+	if (ret)
+		return ret;
+
+	*val = -*val;
+
+	return 0;
+}
+
+static int qcom_fg_get_status(struct qcom_fg_chip *chip,
+			      struct power_supply *psy, int *val)
+{
+	union power_supply_propval supplier;
+	int temp, ret;
+
+	ret = power_supply_get_property_from_supplier(psy,
+						      POWER_SUPPLY_PROP_STATUS,
+						      &supplier);
+	if (!ret && supplier.intval != POWER_SUPPLY_STATUS_UNKNOWN) {
+		*val = supplier.intval;
+		return 0;
+	}
+
+	*val = POWER_SUPPLY_STATUS_UNKNOWN;
+
+	ret = chip->ops->get_capacity(chip, &temp);
+	if (ret)
+		return ret;
+
+	if (temp == 100) {
+		*val = POWER_SUPPLY_STATUS_FULL;
+		return 0;
+	}
+
+	ret = qcom_fg_get_battery_current(chip, &temp);
+	if (ret)
+		return ret;
+
+	if (temp < 0)
+		*val = POWER_SUPPLY_STATUS_DISCHARGING;
+	else if (temp > 0)
+		*val = POWER_SUPPLY_STATUS_CHARGING;
+	else
+		*val = POWER_SUPPLY_STATUS_NOT_CHARGING;
+
+	return 0;
+}
+
 static int qcom_fg_get_property(struct power_supply *psy,
 		enum power_supply_property psp,
 		union power_supply_propval *val)
 {
 	struct qcom_fg_chip *chip = power_supply_get_drvdata(psy);
-	int temp, ret = 0;
+	int ret = 0;
 
 	dev_dbg(chip->dev, "Getting property: %d", psp);
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
-		/* Get status from charger if available */
-		if (chip->chg_psy &&
-			chip->status != POWER_SUPPLY_STATUS_UNKNOWN) {
-			val->intval = chip->status;
-			break;
-		} else {
-			/*
-			 * Fall back to capacity and current-based
-			 * status checking
-			 */
-			ret = chip->ops->get_capacity(chip, &temp);
-			if (ret) {
-				val->intval = POWER_SUPPLY_STATUS_UNKNOWN;
-				break;
-			}
-			if (temp == 100) {
-				val->intval = POWER_SUPPLY_STATUS_FULL;
-				break;
-			}
-
-			ret = chip->ops->get_current(chip, &temp);
-			if (ret) {
-				val->intval = POWER_SUPPLY_STATUS_UNKNOWN;
-				break;
-			}
-			if (temp < 0)
-				val->intval = POWER_SUPPLY_STATUS_CHARGING;
-			else if (temp > 0)
-				val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
-			else
-				val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
-		}
-
+		ret = qcom_fg_get_status(chip, psy, &val->intval);
 		break;
 	case POWER_SUPPLY_PROP_TECHNOLOGY:
 		val->intval = POWER_SUPPLY_TECHNOLOGY_LION;
@@ -921,19 +944,10 @@ static int qcom_fg_get_property(struct power_supply *psy,
 		ret = chip->ops->get_capacity(chip, &val->intval);
 		break;
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
-		ret = chip->ops->get_current(chip, &val->intval);
+		ret = qcom_fg_get_battery_current(chip, &val->intval);
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
 		ret = chip->ops->get_voltage(chip, &val->intval);
-		break;
-	case POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN:
-		val->intval = chip->batt_info->voltage_min_design_uv;
-		break;
-	case POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN:
-		val->intval = chip->batt_info->voltage_max_design_uv;
-		break;
-	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
-		val->intval = chip->batt_info->charge_full_design_uah;
 		break;
 	case POWER_SUPPLY_PROP_PRESENT:
 		val->intval = 1;
@@ -961,6 +975,7 @@ static const struct power_supply_desc batt_psy_desc = {
 	.properties = qcom_fg_props,
 	.num_properties = ARRAY_SIZE(qcom_fg_props),
 	.get_property = qcom_fg_get_property,
+	.external_power_changed = power_supply_changed,
 };
 
 /********************
@@ -1089,51 +1104,6 @@ static irqreturn_t qcom_fg_handle_mem_avail(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
-static void qcom_fg_status_changed_worker(struct work_struct *work)
-{
-	struct qcom_fg_chip *chip = container_of(work, struct qcom_fg_chip,
-						status_changed_work.work);
-
-	power_supply_changed(chip->batt_psy);
-}
-
-static int qcom_fg_notifier_call(struct notifier_block *nb,
-		unsigned long val, void *v)
-{
-	struct qcom_fg_chip *chip = container_of(nb, struct qcom_fg_chip, nb);
-	struct power_supply *psy = v;
-	union power_supply_propval propval;
-	int ret;
-
-	if (psy == chip->chg_psy) {
-		ret = power_supply_get_property(psy,
-				POWER_SUPPLY_PROP_STATUS, &propval);
-		if (ret)
-			chip->status = POWER_SUPPLY_STATUS_UNKNOWN;
-
-		chip->status = propval.intval;
-
-		power_supply_changed(chip->batt_psy);
-
-		if (chip->status == POWER_SUPPLY_STATUS_UNKNOWN) {
-			/*
-			 * REVISIT: Find better solution or remove current-based
-			 * status checking once checking is properly implemented
-			 * in charger drivers
-
-			 * Sometimes it take a while for current to stabilize,
-			 * so signal property change again later to make sure
-			 * current-based status is properly detected.
-			 */
-			cancel_delayed_work_sync(&chip->status_changed_work);
-			schedule_delayed_work(&chip->status_changed_work,
-						msecs_to_jiffies(1000));
-		}
-	}
-
-	return NOTIFY_OK;
-}
-
 static int qcom_fg_probe(struct platform_device *pdev)
 {
 	struct power_supply_config supply_config = {};
@@ -1212,12 +1182,6 @@ static int qcom_fg_probe(struct platform_device *pdev)
 	}
 
 	platform_set_drvdata(pdev, chip);
-
-	ret = power_supply_get_battery_info(chip->batt_psy, &chip->batt_info);
-	if (ret) {
-		dev_err(&pdev->dev, "Failed to get battery info: %d\n", ret);
-		return ret;
-	}
 
 	/* Initialize SRAM */
 	if (of_device_is_compatible(pdev->dev.of_node, "qcom,pmi8994-fg")) {
@@ -1303,29 +1267,12 @@ static int qcom_fg_probe(struct platform_device *pdev)
 		return ret;
 	}
 
-	chip->chg_psy = NULL;
-
-	if (chip->chg_psy) {
-		INIT_DELAYED_WORK(&chip->status_changed_work,
-			qcom_fg_status_changed_worker);
-
-		chip->nb.notifier_call = qcom_fg_notifier_call;
-		ret = power_supply_reg_notifier(&chip->nb);
-		if (ret) {
-			dev_err(chip->dev,
-				"Failed to register notifier: %d\n", ret);
-			return ret;
-		}
-	}
-
 	return 0;
 }
 
 static void qcom_fg_remove(struct platform_device *pdev)
 {
 	struct qcom_fg_chip *chip = platform_get_drvdata(pdev);
-
-	power_supply_put_battery_info(chip->batt_psy, chip->batt_info);
 
 	if(chip->sram_wq)
 		destroy_workqueue(chip->sram_wq);
