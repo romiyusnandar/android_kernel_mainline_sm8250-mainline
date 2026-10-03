@@ -14,6 +14,7 @@
 #include <linux/iio/consumer.h>
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
+#include <linux/math64.h>
 #include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
@@ -22,6 +23,7 @@
 #include <linux/power_supply.h>
 #include <linux/regmap.h>
 #include <linux/types.h>
+#include <linux/unaligned.h>
 #include <linux/workqueue.h>
 
 /* clang-format off */
@@ -72,6 +74,10 @@
 
 #define FAST_CHARGE_CURRENT_CFG			0x61
 #define FAST_CHARGE_CURRENT_SETTING_MASK	GENMASK(7, 0)
+
+#define CHGR_ADC_ITERM_UP_THD_MSB		0x67
+#define CHGR_ADC_TERM_CFG			0x6c
+#define TERM_BASED_ON_SAMPLE_CNT		BIT(0)
 
 #define FLOAT_VOLTAGE_CFG			0x70
 #define FLOAT_VOLTAGE_SETTING_MASK		GENMASK(7, 0)
@@ -262,6 +268,9 @@
 #define FLOAT_VOLTAGE_MIN_UV		3600000
 #define FLOAT_VOLTAGE_MAX_UV		4790000
 #define FLOAT_VOLTAGE_STEP_UV		10000
+
+#define ITERM_LIMIT_UA			10000000
+#define ITERM_RAW_MAX			32767
 /* clang-format on */
 
 enum charger_status {
@@ -459,6 +468,28 @@ static int smb5_set_current_limit(struct smb5_chip *chip, unsigned int val)
 
 	return regmap_write(chip->regmap, chip->base + USBIN_CURRENT_LIMIT_CFG,
 		val_raw);
+}
+
+static int smb5_set_term_current(struct smb5_chip *chip, int ua)
+{
+	u8 buf[2];
+	s16 raw;
+	int rc;
+
+	if (ua > ITERM_LIMIT_UA)
+		return -EINVAL;
+
+	raw = -div_s64((s64)ua * ITERM_RAW_MAX, ITERM_LIMIT_UA);
+	put_unaligned_be16(raw, buf);
+
+	rc = regmap_update_bits(chip->regmap, chip->base + CHGR_ADC_TERM_CFG,
+				TERM_BASED_ON_SAMPLE_CNT,
+				TERM_BASED_ON_SAMPLE_CNT);
+	if (rc < 0)
+		return rc;
+
+	return regmap_bulk_write(chip->regmap,
+				 chip->base + CHGR_ADC_ITERM_UP_THD_MSB, buf, 2);
 }
 
 static void smb5_status_change_work(struct work_struct *work)
@@ -899,6 +930,14 @@ static int smb5_probe(struct platform_device *pdev)
 				FLOAT_VOLTAGE_SETTING_MASK, rc);
 	if (rc < 0)
 		return dev_err_probe(chip->dev, rc, "Couldn't set vbat max\n");
+
+	if (chip->batt_info->charge_term_current_ua > 0) {
+		rc = smb5_set_term_current(chip,
+					   chip->batt_info->charge_term_current_ua);
+		if (rc < 0)
+			return dev_err_probe(chip->dev, rc,
+					     "Couldn't set termination current\n");
+	}
 
 	rc = smb5_init_irq(chip, &irq, "bat-ov", smb5_handle_batt_overvoltage);
 	if (rc < 0)
