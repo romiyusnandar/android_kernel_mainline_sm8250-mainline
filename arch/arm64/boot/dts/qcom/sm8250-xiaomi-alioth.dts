@@ -77,6 +77,7 @@
 		energy-full-design-microwatt-hours = <17500000>;
 		voltage-min-design-microvolt = <3400000>;
 		voltage-max-design-microvolt = <4450000>;
+		charge-term-current-microamp = <220000>;
 	};
 
 	gpio_keys: gpio-keys {
