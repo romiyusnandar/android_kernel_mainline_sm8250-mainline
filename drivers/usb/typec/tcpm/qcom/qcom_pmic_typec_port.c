@@ -479,6 +479,7 @@ static int qcom_pmic_typec_port_set_cc(struct tcpc_dev *tcpc,
 	switch (cc) {
 	case TYPEC_CC_OPEN:
 		currsrc = TYPEC_SRC_RP_SEL_80UA;
+		mode = TYPEC_DISABLE_CMD;
 		break;
 	case TYPEC_CC_RP_DEF:
 		currsrc = TYPEC_SRC_RP_SEL_80UA;
@@ -503,6 +504,12 @@ static int qcom_pmic_typec_port_set_cc(struct tcpc_dev *tcpc,
 		ret = regmap_write(pmic_typec_port->regmap,
 				   pmic_typec_port->base + TYPEC_CURRSRC_CFG_REG,
 				   currsrc);
+		if (ret)
+			goto done;
+	} else if (mode == TYPEC_DISABLE_CMD) {
+		ret = regmap_write(pmic_typec_port->regmap,
+				   pmic_typec_port->base + TYPEC_MODE_CFG_REG,
+				   TYPEC_DISABLE_CMD);
 		if (ret)
 			goto done;
 	}
