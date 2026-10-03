@@ -80,7 +80,10 @@ struct qcom_fg_ops {
 	int (*set_temp_threshold)(struct qcom_fg_chip *chip,
 			enum power_supply_property psp, int);
 
+	const enum power_supply_property *properties;
+	size_t num_properties;
 	short memif_base;
+	bool use_dma;
 };
 
 struct qcom_fg_chip {
@@ -89,6 +92,7 @@ struct qcom_fg_chip {
 	struct regmap *regmap;
 	const struct qcom_fg_ops *ops;
 
+	struct power_supply_desc batt_psy_desc;
 	struct power_supply *batt_psy;
 
 	struct completion sram_access_granted;
@@ -827,38 +831,7 @@ static int qcom_fg_gen4_get_temperature(struct qcom_fg_chip *chip, int *val)
  * BATTERY POWER SUPPLY
  * **********************/
 
-/* Pre-Gen3 fuel gauge. PMI8996 and older */
-static const struct qcom_fg_ops ops_fg = {
-	.get_capacity = qcom_fg_get_capacity,
-	.get_temperature = qcom_fg_get_temperature,
-	.get_current = qcom_fg_get_current,
-	.get_voltage = qcom_fg_get_voltage,
-	.get_temp_threshold = qcom_fg_get_temp_threshold,
-	.set_temp_threshold = qcom_fg_set_temp_threshold,
-	.memif_base = 0x400,
-};
-
-/* Gen3 fuel gauge. PMI8998 and newer */
-static const struct qcom_fg_ops ops_fg_gen3 = {
-	.get_capacity = qcom_fg_get_capacity,
-	.get_temperature = qcom_fg_gen3_get_temperature,
-	.get_current = qcom_fg_gen3_get_current,
-	.get_voltage = qcom_fg_gen3_get_voltage,
-	.get_temp_threshold = qcom_fg_gen3_get_temp_threshold,
-	.memif_base = 0x400,
-};
-
-/* Gen4 fuel gauge. PM8150B and newer */
-static const struct qcom_fg_ops ops_fg_gen4 = {
-	.get_capacity = qcom_fg_get_capacity,
-	.get_temperature = qcom_fg_gen4_get_temperature,
-	.get_current = qcom_fg_gen3_get_current,
-	.get_voltage = qcom_fg_gen3_get_voltage,
-	.get_temp_threshold = qcom_fg_gen3_get_temp_threshold,
-	.memif_base = 0x300,
-};
-
-static enum power_supply_property qcom_fg_props[] = {
+static const enum power_supply_property qcom_fg_props[] = {
 	POWER_SUPPLY_PROP_STATUS,
 	POWER_SUPPLY_PROP_TECHNOLOGY,
 	POWER_SUPPLY_PROP_CAPACITY,
@@ -870,6 +843,53 @@ static enum power_supply_property qcom_fg_props[] = {
 	POWER_SUPPLY_PROP_TEMP_MAX,
 	POWER_SUPPLY_PROP_TEMP_ALERT_MIN,
 	POWER_SUPPLY_PROP_TEMP_ALERT_MAX,
+};
+
+static const enum power_supply_property qcom_fg_gen4_props[] = {
+	POWER_SUPPLY_PROP_STATUS,
+	POWER_SUPPLY_PROP_TECHNOLOGY,
+	POWER_SUPPLY_PROP_CAPACITY,
+	POWER_SUPPLY_PROP_CURRENT_NOW,
+	POWER_SUPPLY_PROP_VOLTAGE_NOW,
+	POWER_SUPPLY_PROP_PRESENT,
+	POWER_SUPPLY_PROP_TEMP,
+};
+
+/* Pre-Gen3 fuel gauge. PMI8996 and older */
+static const struct qcom_fg_ops ops_fg = {
+	.get_capacity = qcom_fg_get_capacity,
+	.get_temperature = qcom_fg_get_temperature,
+	.get_current = qcom_fg_get_current,
+	.get_voltage = qcom_fg_get_voltage,
+	.get_temp_threshold = qcom_fg_get_temp_threshold,
+	.set_temp_threshold = qcom_fg_set_temp_threshold,
+	.properties = qcom_fg_props,
+	.num_properties = ARRAY_SIZE(qcom_fg_props),
+	.memif_base = 0x400,
+};
+
+/* Gen3 fuel gauge. PMI8998 and newer */
+static const struct qcom_fg_ops ops_fg_gen3 = {
+	.get_capacity = qcom_fg_get_capacity,
+	.get_temperature = qcom_fg_gen3_get_temperature,
+	.get_current = qcom_fg_gen3_get_current,
+	.get_voltage = qcom_fg_gen3_get_voltage,
+	.get_temp_threshold = qcom_fg_gen3_get_temp_threshold,
+	.properties = qcom_fg_props,
+	.num_properties = ARRAY_SIZE(qcom_fg_props),
+	.memif_base = 0x400,
+};
+
+/* Gen4 fuel gauge. PM8150B and newer */
+static const struct qcom_fg_ops ops_fg_gen4 = {
+	.get_capacity = qcom_fg_get_capacity,
+	.get_temperature = qcom_fg_gen4_get_temperature,
+	.get_current = qcom_fg_gen3_get_current,
+	.get_voltage = qcom_fg_gen3_get_voltage,
+	.properties = qcom_fg_gen4_props,
+	.num_properties = ARRAY_SIZE(qcom_fg_gen4_props),
+	.memif_base = 0x300,
+	.use_dma = true,
 };
 
 static int qcom_fg_get_battery_current(struct qcom_fg_chip *chip, int *val)
@@ -972,8 +992,6 @@ static int qcom_fg_get_property(struct power_supply *psy,
 static const struct power_supply_desc batt_psy_desc = {
 	.name = "qcom-battery",
 	.type = POWER_SUPPLY_TYPE_BATTERY,
-	.properties = qcom_fg_props,
-	.num_properties = ARRAY_SIZE(qcom_fg_props),
 	.get_property = qcom_fg_get_property,
 	.external_power_changed = power_supply_changed,
 };
@@ -1078,6 +1096,33 @@ static int qcom_fg_clear_ima(struct qcom_fg_chip *chip,
 	return 0;
 }
 
+static int qcom_fg_ima_init(struct qcom_fg_chip *chip)
+{
+	int ret;
+
+	/*
+	 * Change the FG_MEM_INT interrupt to track IACS_READY
+	 * condition instead of end-of-transaction. This makes sure
+	 * that the next transaction starts only after the hw is ready.
+	 * IACS_INTR_SRC_SLCT is BIT(3)
+	 */
+	ret = qcom_fg_masked_write(chip,
+		MEM_INTF_IMA_CFG(chip), BIT(3), BIT(3));
+	if (ret) {
+		dev_err(chip->dev,
+			"Failed to configure interrupt sourete: %d\n", ret);
+		return ret;
+	}
+
+	ret = qcom_fg_clear_ima(chip, true);
+	if (ret && ret != -EAGAIN) {
+		dev_err(chip->dev, "Failed to clear IMA exception: %d\n", ret);
+		return ret;
+	}
+
+	return 0;
+}
+
 static irqreturn_t qcom_fg_handle_soc_delta(int irq, void *data)
 {
 	struct qcom_fg_chip *chip = data;
@@ -1135,24 +1180,10 @@ static int qcom_fg_probe(struct platform_device *pdev)
 	}
 	chip->base = be32_to_cpu(*prop_addr);
 
-	/*
-	 * Change the FG_MEM_INT interrupt to track IACS_READY
-	 * condition instead of end-of-transaction. This makes sure
-	 * that the next transaction starts only after the hw is ready.
-	 * IACS_INTR_SRC_SLCT is BIT(3)
-	 */
-	ret = qcom_fg_masked_write(chip,
-		MEM_INTF_IMA_CFG(chip), BIT(3), BIT(3));
-	if (ret) {
-		dev_err(chip->dev,
-			"Failed to configure interrupt sourete: %d\n", ret);
-		return ret;
-	}
-
-	ret = qcom_fg_clear_ima(chip, true);
-	if (ret && ret != -EAGAIN) {
-		dev_err(chip->dev, "Failed to clear IMA exception: %d\n", ret);
-		return ret;
+	if (!chip->ops->use_dma) {
+		ret = qcom_fg_ima_init(chip);
+		if (ret)
+			return ret;
 	}
 
 	/* Check and clear DMA errors */
@@ -1173,8 +1204,12 @@ static int qcom_fg_probe(struct platform_device *pdev)
 	supply_config.drv_data = chip;
 	supply_config.fwnode = dev_fwnode(&pdev->dev);
 
+	chip->batt_psy_desc = batt_psy_desc;
+	chip->batt_psy_desc.properties = chip->ops->properties;
+	chip->batt_psy_desc.num_properties = chip->ops->num_properties;
+
 	chip->batt_psy = devm_power_supply_register(chip->dev,
-			&batt_psy_desc, &supply_config);
+			&chip->batt_psy_desc, &supply_config);
 	if (IS_ERR(chip->batt_psy)) {
 		if (PTR_ERR(chip->batt_psy) != -EPROBE_DEFER)
 			dev_err(&pdev->dev, "Failed to register battery\n");
