@@ -6,6 +6,7 @@
 #include <linux/kernel.h>
 #include <linux/math64.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of_address.h>
 #include <linux/of_device.h>
 #include <linux/of_irq.h>
@@ -13,6 +14,7 @@
 #include <linux/power_supply.h>
 #include <linux/regmap.h>
 #include <linux/types.h>
+#include <linux/unaligned.h>
 #include <linux/workqueue.h>
 
 /* SOC */
@@ -29,9 +31,6 @@
 #define PARAM_ADDR_BATT_VOLTAGE		0x1a0
 #define PARAM_ADDR_BATT_CURRENT		0x1a2
 
-/* RRADC */
-#define ADC_RR_BATT_TEMP_LSB		0x288
-
 /* MEMIF */
 #define MEM_INTF_STS(chip)			(chip->ops->memif_base + 0x10)
 #define MEM_INTF_CFG(chip)			(chip->ops->memif_base + 0x50)
@@ -44,8 +43,27 @@
 #define MEM_INTF_ADDR_LSB(chip)			(chip->ops->memif_base + 0x61)
 #define MEM_INTF_RD_DATA0(chip)			(chip->ops->memif_base + 0x67)
 #define MEM_INTF_WR_DATA0(chip)			(chip->ops->memif_base + 0x63)
+#define MEM_IF_ARB_CFG(chip)			(chip->ops->memif_base + 0x40)
 #define MEM_IF_DMA_STS(chip)			(chip->ops->memif_base + 0x70)
 #define MEM_IF_DMA_CTL(chip)			(chip->ops->memif_base + 0x71)
+
+#define MEM_IF_ARB_REQ			BIT(0)
+#define MEM_IF_ARB_LO_LATENCY		BIT(1)
+#define MEM_IF_ARB_CLR_LOG		BIT(2)
+#define MEM_IF_GEN4_MEM_GNT		BIT(3)
+#define MEM_IF_IACS_SLCT		BIT(5)
+#define MEM_IF_DMA_ADDR_KIND		BIT(1)
+#define MEM_IF_DMA_GNT_POLL_US		1000
+#define MEM_IF_DMA_GNT_TIMEOUT_US	500000
+
+#define GEN4_SRAM_ACT_BATT_CAP		287
+#define GEN4_SRAM_PROFILE_INTEGRITY	299
+#define GEN4_PROFILE_LOADED		BIT(0)
+#define GEN4_SRAM_BATT_TEMP		328
+#define GEN4_SRAM_OCV			425
+#define GEN4_SRAM_CC_SOC_SW		464
+#define GEN4_CC_SOC_FULL		GENMASK(29, 0)
+#define GEN4_OCV_MASK			GENMASK(14, 0)
 
 /* SRAM addresses */
 #define TEMP_THRESHOLD			0x454
@@ -79,6 +97,9 @@ struct qcom_fg_ops {
 			enum power_supply_property psp, int *);
 	int (*set_temp_threshold)(struct qcom_fg_chip *chip,
 			enum power_supply_property psp, int);
+	int (*get_charge_full)(struct qcom_fg_chip *chip, int *val);
+	int (*get_charge_counter)(struct qcom_fg_chip *chip, int *val);
+	int (*get_voltage_ocv)(struct qcom_fg_chip *chip, int *val);
 
 	const enum power_supply_property *properties;
 	size_t num_properties;
@@ -102,6 +123,23 @@ struct qcom_fg_chip {
 	spinlock_t sram_request_lock;
 	spinlock_t sram_rw_lock;
 	int sram_requests;
+
+	struct mutex dma_lock;
+};
+
+struct qcom_fg_dma_partition {
+	u16 start;
+	u16 end;
+	u16 addr;
+};
+
+static const struct qcom_fg_dma_partition qcom_fg_gen4_dma_partitions[] = {
+	{ .start = 0, .end = 63, .addr = 0x420 },
+	{ .start = 64, .end = 169, .addr = 0x520 },
+	{ .start = 170, .end = 274, .addr = 0x620 },
+	{ .start = 275, .end = 299, .addr = 0x720 },
+	{ .start = 300, .end = 405, .addr = 0x820 },
+	{ .start = 406, .end = 486, .addr = 0x920 },
 };
 
 /************************
@@ -803,27 +841,176 @@ static int qcom_fg_gen3_get_temp_threshold(struct qcom_fg_chip *chip,
  * BATTERY STATUS, GEN4
  * ***********************/
 
-/*
- * @brief qcom_fg_gen4_get_temperature() - Get temperature of battery
- *
- * @param chip Pointer to chip
- * @param val Pointer to store value at
- * @return int 0 on success, negative errno on error
- */
-static int qcom_fg_gen4_get_temperature(struct qcom_fg_chip *chip, int *val)
+static int qcom_fg_dma_release(struct qcom_fg_chip *chip)
 {
-	int temp;
-	u8 readval[2];
 	int ret;
 
-	ret = qcom_fg_read(chip, readval, ADC_RR_BATT_TEMP_LSB, 2);
+	ret = qcom_fg_masked_write(chip, MEM_INTF_CFG(chip),
+				   RIF_MEM_ACCESS_REQ | MEM_IF_IACS_SLCT, 0);
+	if (ret)
+		return ret;
+
+	return qcom_fg_masked_write(chip, MEM_IF_ARB_CFG(chip),
+				    MEM_IF_ARB_REQ, 0);
+}
+
+static int qcom_fg_dma_request(struct qcom_fg_chip *chip)
+{
+	unsigned int sts;
+	int ret;
+
+	ret = qcom_fg_masked_write(chip, MEM_IF_ARB_CFG(chip),
+				   MEM_IF_ARB_REQ, MEM_IF_ARB_REQ);
+	if (ret)
+		return ret;
+
+	ret = qcom_fg_masked_write(chip, MEM_INTF_CFG(chip),
+				   RIF_MEM_ACCESS_REQ | MEM_IF_IACS_SLCT,
+				   RIF_MEM_ACCESS_REQ);
+	if (ret)
+		goto release;
+
+	usleep_range(40, 50);
+
+	ret = regmap_read_poll_timeout(chip->regmap,
+				       chip->base + MEM_INTF_STS(chip), sts,
+				       sts & MEM_IF_GEN4_MEM_GNT,
+				       MEM_IF_DMA_GNT_POLL_US,
+				       MEM_IF_DMA_GNT_TIMEOUT_US);
+	if (!ret)
+		return 0;
+
+release:
+	qcom_fg_dma_release(chip);
+
+	return ret;
+}
+
+static int qcom_fg_dma_read(struct qcom_fg_chip *chip, u16 word, u8 offset,
+			    u8 *val, int len)
+{
+	const struct qcom_fg_dma_partition *part = NULL;
+	u16 last = word + (offset + len - 1) / 2;
+	int i, ret, err;
+
+	for (i = 0; i < ARRAY_SIZE(qcom_fg_gen4_dma_partitions); i++) {
+		if (word >= qcom_fg_gen4_dma_partitions[i].start &&
+		    word <= qcom_fg_gen4_dma_partitions[i].end) {
+			part = &qcom_fg_gen4_dma_partitions[i];
+			break;
+		}
+	}
+
+	if (!part || last > part->end)
+		return -EINVAL;
+
+	guard(mutex)(&chip->dma_lock);
+
+	ret = qcom_fg_dma_request(chip);
 	if (ret) {
-		dev_err(chip->dev, "Failed to read temperature: %d", ret);
+		dev_err(chip->dev, "Failed to get SRAM access: %d\n", ret);
 		return ret;
 	}
 
-	temp = readval[1] << 8 | readval[0];
-	*val = temp * 10;
+	ret = qcom_fg_read(chip, val,
+			   part->addr + (word - part->start) * 2 + offset, len);
+
+	err = qcom_fg_dma_release(chip);
+
+	return ret ? ret : err;
+}
+
+static int qcom_fg_dma_init(struct qcom_fg_chip *chip)
+{
+	int ret;
+
+	ret = qcom_fg_masked_write(chip, MEM_IF_DMA_CTL(chip),
+				   MEM_IF_DMA_ADDR_KIND, MEM_IF_DMA_ADDR_KIND);
+	if (ret)
+		return ret;
+
+	ret = qcom_fg_dma_release(chip);
+	if (ret)
+		return ret;
+
+	return qcom_fg_masked_write(chip, MEM_IF_ARB_CFG(chip),
+				    MEM_IF_ARB_LO_LATENCY | MEM_IF_ARB_CLR_LOG,
+				    MEM_IF_ARB_LO_LATENCY);
+}
+
+static void qcom_fg_gen4_check_profile(struct qcom_fg_chip *chip)
+{
+	u8 integrity;
+	int ret;
+
+	ret = qcom_fg_dma_read(chip, GEN4_SRAM_PROFILE_INTEGRITY, 0,
+			       &integrity, 1);
+	if (ret)
+		return;
+
+	if (!(integrity & GEN4_PROFILE_LOADED))
+		dev_warn(chip->dev, "No battery profile loaded, capacity is not accurate\n");
+}
+
+static int qcom_fg_gen4_get_temperature(struct qcom_fg_chip *chip, int *val)
+{
+	u8 buf[2];
+	int ret;
+
+	ret = qcom_fg_dma_read(chip, GEN4_SRAM_BATT_TEMP, 0, buf, sizeof(buf));
+	if (ret)
+		return ret;
+
+	*val = sign_extend32(get_unaligned_le16(buf), 9) * 10 / 4;
+
+	return 0;
+}
+
+static int qcom_fg_gen4_get_charge_full(struct qcom_fg_chip *chip, int *val)
+{
+	u8 buf[2];
+	int ret;
+
+	ret = qcom_fg_dma_read(chip, GEN4_SRAM_ACT_BATT_CAP, 0, buf, sizeof(buf));
+	if (ret)
+		return ret;
+
+	*val = get_unaligned_le16(buf) * 1000;
+
+	return 0;
+}
+
+static int qcom_fg_gen4_get_charge_counter(struct qcom_fg_chip *chip, int *val)
+{
+	int charge_full, ret;
+	u8 buf[4];
+
+	ret = qcom_fg_gen4_get_charge_full(chip, &charge_full);
+	if (ret)
+		return ret;
+
+	ret = qcom_fg_dma_read(chip, GEN4_SRAM_CC_SOC_SW, 0, buf, sizeof(buf));
+	if (ret)
+		return ret;
+
+	*val = div_s64((s64)(s32)get_unaligned_le32(buf) * charge_full,
+		       GEN4_CC_SOC_FULL);
+
+	return 0;
+}
+
+static int qcom_fg_gen4_get_voltage_ocv(struct qcom_fg_chip *chip, int *val)
+{
+	u8 buf[2];
+	int ret;
+
+	ret = qcom_fg_dma_read(chip, GEN4_SRAM_OCV, 0, buf, sizeof(buf));
+	if (ret)
+		return ret;
+
+	*val = div_u64((u64)(get_unaligned_le16(buf) & GEN4_OCV_MASK) * 244141,
+		       1000);
+
 	return 0;
 }
 
@@ -853,6 +1040,9 @@ static const enum power_supply_property qcom_fg_gen4_props[] = {
 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
 	POWER_SUPPLY_PROP_PRESENT,
 	POWER_SUPPLY_PROP_TEMP,
+	POWER_SUPPLY_PROP_CHARGE_FULL,
+	POWER_SUPPLY_PROP_CHARGE_COUNTER,
+	POWER_SUPPLY_PROP_VOLTAGE_OCV,
 };
 
 /* Pre-Gen3 fuel gauge. PMI8996 and older */
@@ -886,6 +1076,9 @@ static const struct qcom_fg_ops ops_fg_gen4 = {
 	.get_temperature = qcom_fg_gen4_get_temperature,
 	.get_current = qcom_fg_gen3_get_current,
 	.get_voltage = qcom_fg_gen3_get_voltage,
+	.get_charge_full = qcom_fg_gen4_get_charge_full,
+	.get_charge_counter = qcom_fg_gen4_get_charge_counter,
+	.get_voltage_ocv = qcom_fg_gen4_get_voltage_ocv,
 	.properties = qcom_fg_gen4_props,
 	.num_properties = ARRAY_SIZE(qcom_fg_gen4_props),
 	.memif_base = 0x300,
@@ -974,6 +1167,15 @@ static int qcom_fg_get_property(struct power_supply *psy,
 		break;
 	case POWER_SUPPLY_PROP_TEMP:
 		ret = chip->ops->get_temperature(chip, &val->intval);
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_FULL:
+		ret = chip->ops->get_charge_full(chip, &val->intval);
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
+		ret = chip->ops->get_charge_counter(chip, &val->intval);
+		break;
+	case POWER_SUPPLY_PROP_VOLTAGE_OCV:
+		ret = chip->ops->get_voltage_ocv(chip, &val->intval);
 		break;
 	case POWER_SUPPLY_PROP_TEMP_MIN:
 	case POWER_SUPPLY_PROP_TEMP_MAX:
@@ -1199,6 +1401,20 @@ static int qcom_fg_probe(struct platform_device *pdev)
 	if (ret < 0) {
 		dev_err(chip->dev, "Failed to write dma_ctl: %d\n", ret);
 		return ret;
+	}
+
+	if (chip->ops->use_dma) {
+		ret = devm_mutex_init(chip->dev, &chip->dma_lock);
+		if (ret)
+			return ret;
+
+		ret = qcom_fg_dma_init(chip);
+		if (ret) {
+			dev_err(chip->dev, "Failed to set up SRAM DMA: %d\n", ret);
+			return ret;
+		}
+
+		qcom_fg_gen4_check_profile(chip);
 	}
 
 	supply_config.drv_data = chip;
