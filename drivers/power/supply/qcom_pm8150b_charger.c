@@ -413,11 +413,6 @@ static int smb5_get_prop_status(struct smb5_chip *chip, int *val)
 		return rc;
 	}
 
-	if (stat[1] & VBATT_GTET_INHIBIT_BIT) {
-		*val = POWER_SUPPLY_STATUS_NOT_CHARGING;
-		return 0;
-	}
-
 	stat[0] = stat[0] & BATTERY_CHARGER_STATUS_MASK;
 
 	switch (stat[0]) {
