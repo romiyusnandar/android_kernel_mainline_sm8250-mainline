@@ -123,6 +123,8 @@ static DEFINE_XARRAY_ALLOC(qrtr_ports);
  * @qrtr_tx_lock: lock for qrtr_tx_flow inserts
  * @hello_sent: hello packet send successful
  * @hello_rcvd: remote has sent a hello packet
+ * @hello_awaiting: a sent hello packet has not been answered yet
+ * @hello_reply: answer a hello from the remote that was not a reply to ours
  * @rx_queue: receive queue
  * @item: list item for broadcast list
  * @say_hello: delayed work for sending hello packet
@@ -138,6 +140,8 @@ struct qrtr_node {
 
 	bool hello_sent;
 	bool hello_rcvd;
+	bool hello_awaiting;
+	bool hello_reply;
 
 	struct sk_buff_head rx_queue;
 	struct list_head item;
@@ -386,12 +390,16 @@ static int qrtr_node_enqueue(struct qrtr_node *node, struct sk_buff *skb,
 	if (!rc) {
 		mutex_lock(&node->ep_lock);
 		rc = -ENODEV;
+		if (type == QRTR_TYPE_HELLO)
+			WRITE_ONCE(node->hello_awaiting, true);
 		if (node->ep)
 			rc = node->ep->xmit(node->ep, skb);
 		else
 			kfree_skb(skb);
 		if (!rc && type == QRTR_TYPE_HELLO)
 			node->hello_sent = true;
+		if (rc && type == QRTR_TYPE_HELLO)
+			WRITE_ONCE(node->hello_awaiting, false);
 		mutex_unlock(&node->ep_lock);
 	}
 	/* Need to ensure that a subsequent message carries the otherwise lost
@@ -546,6 +554,10 @@ int qrtr_endpoint_post(struct qrtr_endpoint *ep, const void *data, size_t len)
 	if (cb->type == QRTR_TYPE_HELLO) {
 		/* Pairs with smp_load_acquire() in qrtr_hello_work() */
 		smp_store_release(&node->hello_rcvd, true);
+		if (!xchg(&node->hello_awaiting, false)) {
+			WRITE_ONCE(node->hello_reply, true);
+			schedule_delayed_work(&node->say_hello, 0);
+		}
 	}
 
 	if (cb->type == QRTR_TYPE_RESUME_TX) {
@@ -623,7 +635,7 @@ static void qrtr_hello_work(struct work_struct *work)
 	mutex_unlock(&node->ep_lock);
 
 	from.sq_node = qrtr_local_nid;
-	if (!hello_sent) {
+	if (!hello_sent || xchg(&node->hello_reply, false)) {
 		skb = qrtr_alloc_ctrl_packet(&pkt, GFP_KERNEL);
 		if (!skb)
 			goto retry;
@@ -699,6 +711,8 @@ int qrtr_endpoint_register(struct qrtr_endpoint *ep, unsigned int nid)
 	node->ep = ep;
 
 	node->hello_sent = false;
+	node->hello_awaiting = false;
+	node->hello_reply = false;
 	INIT_DELAYED_WORK(&node->say_hello, qrtr_hello_work);
 
 	xa_init(&node->qrtr_tx_flow);
