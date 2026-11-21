@@ -335,7 +335,6 @@ static const struct cci_reg_sequence s5k3t2_init_setting[] = {
 	{ CCI_REG16(0x6f12), 0x000c },
 	{ CCI_REG16(0x6f12), 0x6047 },
 	{ CCI_REG16(0x6f12), 0x0000 },
-	{ CCI_REG16(0x6028), 0x2000 },
 	{ CCI_REG16(0x602a), 0x1014 },
 	{ CCI_REG16(0x6f12), 0x0100 },
 	{ CCI_REG16(0x6f12), 0x7000 },
@@ -434,7 +433,6 @@ static const struct cci_reg_sequence s5k3t2_5184x3880_mode[] = {
 	{ CCI_REG16(0x0382), 0x0001 },
 	{ CCI_REG16(0x0384), 0x0001 },
 	{ CCI_REG16(0x0386), 0x0001 },
-	{ CCI_REG16(0x6028), 0x4000 },
 	{ CCI_REG16(0x010c), 0x0000 },
 	{ CCI_REG16(0x0114), 0x0300 },
 	{ CCI_REG16(0x0116), 0x3000 },
@@ -501,7 +499,6 @@ static const struct cci_reg_sequence s5k3t2_2592x1940_mode[] = {
 	{ CCI_REG16(0x0382), 0x0002 },
 	{ CCI_REG16(0x0384), 0x0002 },
 	{ CCI_REG16(0x0386), 0x0002 },
-	{ CCI_REG16(0x6028), 0x4000 },
 	{ CCI_REG16(0x010c), 0x0000 },
 	{ CCI_REG16(0x0114), 0x0300 },
 	{ CCI_REG16(0x0116), 0x3000 },
@@ -568,7 +565,6 @@ static const struct cci_reg_sequence s5k3t2_1280x720_mode[] = {
 	{ CCI_REG16(0x0382), 0x0002 },
 	{ CCI_REG16(0x0384), 0x0002 },
 	{ CCI_REG16(0x0386), 0x0006 },
-	{ CCI_REG16(0x6028), 0x4000 },
 	{ CCI_REG16(0x010c), 0x0000 },
 	{ CCI_REG16(0x0114), 0x0300 },
 	{ CCI_REG16(0x0116), 0x3000 },
@@ -661,19 +657,92 @@ static bool s5k3t2_filter_by_link_freq(const void *array, size_t index,
 				       const void *context)
 {
 	const struct s5k3t2_mode *mode = array;
-	const struct s5k3t2 *s5k3t2 = context;
+	const unsigned int *link_freq_index = context;
 
-	return s5k3t2->link_freq_bitmap & BIT(mode->link_freq_index);
+	return mode->link_freq_index == *link_freq_index;
 }
 
-static const struct s5k3t2_mode *s5k3t2_find_mode(struct s5k3t2 *s5k3t2,
-						  u32 width, u32 height)
+static const struct s5k3t2_mode *
+s5k3t2_find_mode(unsigned int link_freq_index, u32 width, u32 height)
 {
 	return v4l2_find_nearest_size_conditional(s5k3t2_supported_modes,
 						  ARRAY_SIZE(s5k3t2_supported_modes),
 						  width, height, width, height,
 						  s5k3t2_filter_by_link_freq,
-						  s5k3t2);
+						  &link_freq_index);
+}
+
+static u32 s5k3t2_get_format_code(struct s5k3t2 *s5k3t2)
+{
+	unsigned int i;
+
+	i = (s5k3t2->vflip->val ? 2 : 0) | (s5k3t2->hflip->val ? 1 : 0);
+
+	return s5k3t2_mbus_formats[i];
+}
+
+static void s5k3t2_format_from_mode(struct s5k3t2 *s5k3t2,
+				    const struct s5k3t2_mode *mode,
+				    struct v4l2_mbus_framefmt *fmt)
+{
+	fmt->code = s5k3t2_get_format_code(s5k3t2);
+	fmt->width = mode->width;
+	fmt->height = mode->height;
+	fmt->field = V4L2_FIELD_NONE;
+	fmt->colorspace = V4L2_COLORSPACE_RAW;
+	fmt->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
+	fmt->quantization = V4L2_QUANTIZATION_FULL_RANGE;
+	fmt->xfer_func = V4L2_XFER_FUNC_NONE;
+}
+
+static int s5k3t2_update_controls(struct s5k3t2 *s5k3t2,
+				  const struct s5k3t2_mode *mode)
+{
+	s64 hblank, vblank, exposure_max;
+	int ret;
+
+	hblank = mode->hts - mode->width;
+	ret = __v4l2_ctrl_modify_range(s5k3t2->hblank, hblank, hblank, 1,
+				       hblank);
+	if (ret)
+		return ret;
+
+	vblank = mode->vts - mode->height;
+	ret = __v4l2_ctrl_modify_range(s5k3t2->vblank, vblank,
+				       S5K3T2_VTS_MAX - mode->height, 1,
+				       vblank);
+	if (ret)
+		return ret;
+
+	ret = __v4l2_ctrl_s_ctrl(s5k3t2->vblank, vblank);
+	if (ret)
+		return ret;
+
+	exposure_max = mode->vts - S5K3T2_EXPOSURE_MARGIN;
+	ret = __v4l2_ctrl_modify_range(s5k3t2->exposure, S5K3T2_EXPOSURE_MIN,
+				       exposure_max, S5K3T2_EXPOSURE_STEP,
+				       mode->exposure);
+	if (ret)
+		return ret;
+
+	return __v4l2_ctrl_s_ctrl(s5k3t2->exposure, mode->exposure);
+}
+
+static int s5k3t2_set_link_freq(struct s5k3t2 *s5k3t2,
+				struct v4l2_subdev_state *state,
+				unsigned int link_freq_index)
+{
+	struct v4l2_mbus_framefmt *fmt = v4l2_subdev_state_get_format(state, 0);
+	const struct s5k3t2_mode *mode;
+
+	mode = s5k3t2_find_mode(link_freq_index, fmt->width, fmt->height);
+	if (mode->width == fmt->width && mode->height == fmt->height)
+		return 0;
+
+	s5k3t2_format_from_mode(s5k3t2, mode, fmt);
+	*v4l2_subdev_state_get_crop(state, 0) = mode->crop;
+
+	return s5k3t2_update_controls(s5k3t2, mode);
 }
 
 static int s5k3t2_set_ctrl(struct v4l2_ctrl *ctrl)
@@ -687,6 +756,9 @@ static int s5k3t2_set_ctrl(struct v4l2_ctrl *ctrl)
 
 	state = v4l2_subdev_get_locked_active_state(&s5k3t2->sd);
 	fmt = v4l2_subdev_state_get_format(state, 0);
+
+	if (ctrl->id == V4L2_CID_LINK_FREQ)
+		return s5k3t2_set_link_freq(s5k3t2, state, ctrl->val);
 
 	if (ctrl->id == V4L2_CID_VBLANK) {
 		exposure_max = fmt->height + ctrl->val - S5K3T2_EXPOSURE_MARGIN;
@@ -756,15 +828,16 @@ static int s5k3t2_init_controls(struct s5k3t2 *s5k3t2)
 	if (ret)
 		return ret;
 
-	mode = s5k3t2_find_mode(s5k3t2, S5K3T2_DEFAULT_WIDTH,
-				S5K3T2_DEFAULT_HEIGHT);
+	mode = s5k3t2_find_mode(__ffs(s5k3t2->link_freq_bitmap),
+				S5K3T2_DEFAULT_WIDTH, S5K3T2_DEFAULT_HEIGHT);
 
 	v4l2_ctrl_handler_init(ctrl_hdlr, 11);
 
 	s5k3t2->link_freq =
-		v4l2_ctrl_new_int_menu(ctrl_hdlr, NULL, V4L2_CID_LINK_FREQ,
-				       ARRAY_SIZE(s5k3t2_link_freq_menu) - 1,
-				       mode->link_freq_index,
+		v4l2_ctrl_new_int_menu(ctrl_hdlr, &s5k3t2_ctrl_ops,
+				       V4L2_CID_LINK_FREQ,
+				       __fls(s5k3t2->link_freq_bitmap),
+				       __ffs(s5k3t2->link_freq_bitmap),
 				       s5k3t2_link_freq_menu);
 
 	v4l2_ctrl_new_std(ctrl_hdlr, NULL, V4L2_CID_PIXEL_RATE,
@@ -809,7 +882,17 @@ static int s5k3t2_init_controls(struct s5k3t2 *s5k3t2)
 	if (ctrl_hdlr->error)
 		return v4l2_ctrl_handler_free(ctrl_hdlr);
 
-	s5k3t2->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+	ret = v4l2_ctrl_modify_range(s5k3t2->link_freq,
+				     __ffs(s5k3t2->link_freq_bitmap),
+				     __fls(s5k3t2->link_freq_bitmap),
+				     ~s5k3t2->link_freq_bitmap,
+				     __ffs(s5k3t2->link_freq_bitmap));
+	if (ret) {
+		v4l2_ctrl_handler_free(ctrl_hdlr);
+		return ret;
+	}
+
+	s5k3t2->link_freq->flags |= V4L2_CTRL_FLAG_MODIFY_LAYOUT;
 	s5k3t2->hflip->flags |= V4L2_CTRL_FLAG_MODIFY_LAYOUT;
 	s5k3t2->vflip->flags |= V4L2_CTRL_FLAG_MODIFY_LAYOUT;
 	v4l2_ctrl_cluster(2, &s5k3t2->hflip);
@@ -833,7 +916,8 @@ static int s5k3t2_enable_streams(struct v4l2_subdev *sd,
 		return ret;
 
 	fmt = v4l2_subdev_state_get_format(state, 0);
-	mode = s5k3t2_find_mode(s5k3t2, fmt->width, fmt->height);
+	mode = s5k3t2_find_mode(s5k3t2->link_freq->val, fmt->width,
+				fmt->height);
 
 	cci_write(s5k3t2->regmap, CCI_REG16(0x6028), 0x4000, &ret);
 	cci_write(s5k3t2->regmap, CCI_REG16(0x0000), 0x0005, &ret);
@@ -860,6 +944,7 @@ static int s5k3t2_enable_streams(struct v4l2_subdev *sd,
 
 	__v4l2_ctrl_grab(s5k3t2->vflip, true);
 	__v4l2_ctrl_grab(s5k3t2->hflip, true);
+	__v4l2_ctrl_grab(s5k3t2->link_freq, true);
 
 	return 0;
 
@@ -884,45 +969,23 @@ static int s5k3t2_disable_streams(struct v4l2_subdev *sd,
 
 	__v4l2_ctrl_grab(s5k3t2->vflip, false);
 	__v4l2_ctrl_grab(s5k3t2->hflip, false);
+	__v4l2_ctrl_grab(s5k3t2->link_freq, false);
 
 	pm_runtime_put_autosuspend(s5k3t2->dev);
 
 	return ret;
 }
 
-static u32 s5k3t2_get_format_code(struct s5k3t2 *s5k3t2)
-{
-	unsigned int i;
-
-	i = (s5k3t2->vflip->val ? 2 : 0) | (s5k3t2->hflip->val ? 1 : 0);
-
-	return s5k3t2_mbus_formats[i];
-}
-
-static void s5k3t2_format_from_mode(struct s5k3t2 *s5k3t2,
-				    const struct s5k3t2_mode *mode,
-				    struct v4l2_mbus_framefmt *fmt)
-{
-	fmt->code = s5k3t2_get_format_code(s5k3t2);
-	fmt->width = mode->width;
-	fmt->height = mode->height;
-	fmt->field = V4L2_FIELD_NONE;
-	fmt->colorspace = V4L2_COLORSPACE_RAW;
-	fmt->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
-	fmt->quantization = V4L2_QUANTIZATION_FULL_RANGE;
-	fmt->xfer_func = V4L2_XFER_FUNC_NONE;
-}
-
 static int s5k3t2_set_pad_format(struct v4l2_subdev *sd,
+				 const struct v4l2_subdev_client_info *ci,
 				 struct v4l2_subdev_state *state,
 				 struct v4l2_subdev_format *fmt)
 {
 	struct s5k3t2 *s5k3t2 = to_s5k3t2(sd);
-	s64 hblank, vblank, exposure_max;
 	const struct s5k3t2_mode *mode;
-	int ret;
 
-	mode = s5k3t2_find_mode(s5k3t2, fmt->format.width, fmt->format.height);
+	mode = s5k3t2_find_mode(s5k3t2->link_freq->val, fmt->format.width,
+				fmt->format.height);
 
 	s5k3t2_format_from_mode(s5k3t2, mode, &fmt->format);
 	*v4l2_subdev_state_get_format(state, 0) = fmt->format;
@@ -931,35 +994,7 @@ static int s5k3t2_set_pad_format(struct v4l2_subdev *sd,
 	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY)
 		return 0;
 
-	ret = __v4l2_ctrl_s_ctrl(s5k3t2->link_freq, mode->link_freq_index);
-	if (ret)
-		return ret;
-
-	hblank = mode->hts - mode->width;
-	ret = __v4l2_ctrl_modify_range(s5k3t2->hblank, hblank, hblank, 1,
-				       hblank);
-	if (ret)
-		return ret;
-
-	vblank = mode->vts - mode->height;
-	ret = __v4l2_ctrl_modify_range(s5k3t2->vblank, vblank,
-				       S5K3T2_VTS_MAX - mode->height, 1,
-				       vblank);
-	if (ret)
-		return ret;
-
-	ret = __v4l2_ctrl_s_ctrl(s5k3t2->vblank, vblank);
-	if (ret)
-		return ret;
-
-	exposure_max = mode->vts - S5K3T2_EXPOSURE_MARGIN;
-	ret = __v4l2_ctrl_modify_range(s5k3t2->exposure, S5K3T2_EXPOSURE_MIN,
-				       exposure_max, S5K3T2_EXPOSURE_STEP,
-				       mode->exposure);
-	if (ret)
-		return ret;
-
-	return __v4l2_ctrl_s_ctrl(s5k3t2->exposure, mode->exposure);
+	return s5k3t2_update_controls(s5k3t2, mode);
 }
 
 static int s5k3t2_enum_mbus_code(struct v4l2_subdev *sd,
@@ -989,7 +1024,7 @@ static int s5k3t2_enum_frame_size(struct v4l2_subdev *sd,
 	for (i = 0; i < ARRAY_SIZE(s5k3t2_supported_modes); i++) {
 		const struct s5k3t2_mode *mode = &s5k3t2_supported_modes[i];
 
-		if (!(s5k3t2->link_freq_bitmap & BIT(mode->link_freq_index)))
+		if (mode->link_freq_index != s5k3t2->link_freq->val)
 			continue;
 
 		if (index--)
@@ -1007,6 +1042,7 @@ static int s5k3t2_enum_frame_size(struct v4l2_subdev *sd,
 }
 
 static int s5k3t2_get_selection(struct v4l2_subdev *sd,
+				const struct v4l2_subdev_client_info *ci,
 				struct v4l2_subdev_state *sd_state,
 				struct v4l2_subdev_selection *sel)
 {
@@ -1044,7 +1080,7 @@ static int s5k3t2_init_state(struct v4l2_subdev *sd,
 		},
 	};
 
-	return s5k3t2_set_pad_format(sd, state, &fmt);
+	return s5k3t2_set_pad_format(sd, NULL, state, &fmt);
 }
 
 static const struct v4l2_subdev_video_ops s5k3t2_video_ops = {
