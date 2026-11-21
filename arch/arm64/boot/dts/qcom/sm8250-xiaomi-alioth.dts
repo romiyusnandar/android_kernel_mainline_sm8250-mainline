@@ -717,7 +717,7 @@
 		power-domains = <&camcc TITAN_TOP_GDSC>;
 
 		orientation = <0>;
-		rotation = <270>;
+		rotation = <90>;
 
 		port {
 			cam_s5k3t2_ep: endpoint {
