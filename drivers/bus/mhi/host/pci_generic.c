@@ -1798,6 +1798,11 @@ static int  __maybe_unused mhi_pci_runtime_suspend(struct device *dev)
 		return -EBUSY;
 	}
 
+	if (mhi_pdev->no_m3) {
+		pci_save_state(pdev);
+		return 0;
+	}
+
 pci_suspend:
 	pci_disable_device(pdev);
 	pci_wake_from_d3(pdev, true);
@@ -1815,6 +1820,10 @@ static int __maybe_unused mhi_pci_runtime_resume(struct device *dev)
 	if (!test_and_clear_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status))
 		return 0;
 
+	if (mhi_pdev->no_m3 && test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status) &&
+	    mhi_cntrl->ee == MHI_EE_AMSS)
+		goto mhi_resume;
+
 	err = pci_enable_device(pdev);
 	if (err)
 		goto err_recovery;
@@ -1826,6 +1835,7 @@ static int __maybe_unused mhi_pci_runtime_resume(struct device *dev)
 			mhi_cntrl->ee != MHI_EE_AMSS)
 		return 0; /* Nothing to do at MHI level */
 
+mhi_resume:
 	/* Exit M3, transition to M0 state */
 	err = mhi_pm_resume(mhi_cntrl);
 	if (err) {
