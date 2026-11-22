@@ -342,6 +342,34 @@ static int ams667xx01_disable(struct drm_panel *panel)
 	return ret;
 }
 
+static int ams667xx01_set_refresh(struct drm_panel *panel,
+				  const struct drm_display_mode *mode)
+{
+	struct ams667xx01 *ctx = to_ams667xx01(panel);
+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+	bool high = drm_mode_vrefresh(mode) > 60;
+
+	guard(mutex)(&ctx->lock);
+
+	if (!ctx->prepared)
+		return 0;
+
+	if (high)
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x60, 0x10);
+	else
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x60, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0x5a, 0x5a);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfc, 0x5a, 0x5a);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb0, 0x16);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xd1, 0x2e);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfc, 0xa5, 0xa5);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
+	if (!high)
+		mipi_dsi_msleep(&dsi_ctx, 12);
+
+	return dsi_ctx.accum_err;
+}
+
 static int ams667xx01_unprepare(struct drm_panel *panel)
 {
 	struct ams667xx01 *ctx = to_ams667xx01(panel);
@@ -403,6 +431,7 @@ static int ams667xx01_get_modes(struct drm_panel *panel,
 static const struct drm_panel_funcs ams667xx01_panel_funcs = {
 	.prepare = ams667xx01_prepare,
 	.enable = ams667xx01_enable,
+	.set_refresh = ams667xx01_set_refresh,
 	.disable = ams667xx01_disable,
 	.unprepare = ams667xx01_unprepare,
 	.get_modes = ams667xx01_get_modes,
