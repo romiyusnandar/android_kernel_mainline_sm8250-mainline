@@ -288,8 +288,6 @@ static int ams667xx01_prepare(struct drm_panel *panel)
 		return ret;
 	}
 
-	msleep(28);
-
 	ctx->dimming = false;
 	ctx->prepared = true;
 
@@ -310,8 +308,6 @@ static int ams667xx01_enable(struct drm_panel *panel)
 		return ret;
 	}
 
-	usleep_range(10000, 11000);
-
 	drm_dsc_pps_payload_pack(&pps, ctx->desc->dsc);
 
 	ret = mipi_dsi_picture_parameter_set(dsi, &pps);
@@ -320,9 +316,7 @@ static int ams667xx01_enable(struct drm_panel *panel)
 		return ret;
 	}
 
-	msleep(28);
-
-	return ret;
+	return 0;
 }
 
 static int ams667xx01_disable(struct drm_panel *panel)
