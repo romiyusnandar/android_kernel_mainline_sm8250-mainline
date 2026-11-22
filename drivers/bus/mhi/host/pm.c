@@ -13,6 +13,7 @@
 #include <linux/mhi.h>
 #include <linux/module.h>
 #include <linux/slab.h>
+#include <linux/suspend.h>
 #include <linux/wait.h>
 #include "internal.h"
 #include "trace.h"
@@ -1371,6 +1372,9 @@ void mhi_uevent_notify(struct mhi_controller *mhi_cntrl, enum mhi_ee_type ee)
 	struct device *dev = &mhi_cntrl->mhi_dev->dev;
 	char *buf[2];
 	int ret;
+
+	if (pm_suspend_in_progress())
+		return;
 
 	buf[0] = kasprintf(GFP_KERNEL, "EXEC_ENV=%s", TO_MHI_EXEC_STR(ee));
 	buf[1] = NULL;
