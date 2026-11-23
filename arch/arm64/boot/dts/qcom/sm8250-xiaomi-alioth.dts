@@ -81,6 +81,16 @@
 		charge-term-current-microamp = <220000>;
 	};
 
+	fingerprint {
+		compatible = "fpc,fpc1540-tee";
+		firmware-name = "qcom/sm8250/xiaomi/alioth/fpcali";
+		qcom,lib-firmware-name = "qcom/sm8250/xiaomi/alioth/cmnlib64";
+		vdd-supply = <&vreg_l13a_3p3>;
+		reset-gpios = <&tlmm 24 GPIO_ACTIVE_LOW>;
+		interrupts-extended = <&tlmm 23 IRQ_TYPE_EDGE_RISING>;
+		memory-region = <&fpc_ta_mem>;
+	};
+
 	gpio_keys: gpio-keys {
 		compatible = "gpio-keys";
 
@@ -176,6 +186,14 @@
 	};
 
 	reserved-memory {
+		fpc_ta_mem: fpc-ta-region {
+			compatible = "shared-dma-pool";
+			alloc-ranges = <0x0 0x0 0x0 0xffffffff>;
+			reusable;
+			alignment = <0x0 0x400000>;
+			size = <0x0 0x1000000>;
+		};
+
 		xbl_aop_mem: xbl-aop@80700000 {
 			reg = <0x0 0x80600000 0x0 0x260000>;
 			no-map;
