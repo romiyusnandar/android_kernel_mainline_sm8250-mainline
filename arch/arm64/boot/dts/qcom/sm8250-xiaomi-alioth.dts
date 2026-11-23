@@ -544,6 +544,7 @@
 
 &cci0 {
 	status = "okay";
+	vbus-supply = <&vreg_l5c_1p8>;
 };
 
 &cci0_i2c0 {
@@ -654,6 +655,7 @@
 
 &cci1 {
 	status = "okay";
+	vbus-supply = <&vreg_l5c_1p8>;
 };
 
 &cci1_i2c0 {
