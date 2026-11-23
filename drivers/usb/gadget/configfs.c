@@ -59,6 +59,12 @@ struct gadget_info {
 
 	spinlock_t spinlock;
 	bool unbind;
+#ifdef CONFIG_USB_CONFIGFS_UEVENT
+	bool connected;
+	bool sw_connected;
+	struct work_struct work;
+	struct device *dev;
+#endif
 };
 
 static inline struct gadget_info *to_gadget_info(struct config_item *item)
@@ -1855,6 +1861,130 @@ static void configfs_composite_unbind(struct usb_gadget *gadget)
 	spin_unlock_irqrestore(&gi->spinlock, flags);
 }
 
+#ifdef CONFIG_USB_CONFIGFS_UEVENT
+static int android_usb_index;
+
+static ssize_t state_show(struct device *pdev, struct device_attribute *attr,
+			  char *buf)
+{
+	struct gadget_info *gi = dev_get_drvdata(pdev);
+	struct usb_composite_dev *cdev = &gi->cdev;
+	const char *state = "DISCONNECTED";
+	unsigned long flags;
+
+	spin_lock_irqsave(&cdev->lock, flags);
+	if (cdev->config)
+		state = "CONFIGURED";
+	else if (gi->connected)
+		state = "CONNECTED";
+	spin_unlock_irqrestore(&cdev->lock, flags);
+
+	return sysfs_emit(buf, "%s\n", state);
+}
+static DEVICE_ATTR_RO(state);
+
+static struct attribute *android_usb_attrs[] = {
+	&dev_attr_state.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(android_usb);
+
+static const struct class android_usb_class = {
+	.name = "android_usb",
+};
+
+static void android_work(struct work_struct *work)
+{
+	struct gadget_info *gi = container_of(work, struct gadget_info, work);
+	struct usb_composite_dev *cdev = &gi->cdev;
+	char *disconnected[2] = { "USB_STATE=DISCONNECTED", NULL };
+	char *connected[2] = { "USB_STATE=CONNECTED", NULL };
+	char *configured[2] = { "USB_STATE=CONFIGURED", NULL };
+	bool send_connected = false, send_configured = false;
+	bool send_disconnected = false;
+	unsigned long flags;
+
+	spin_lock_irqsave(&cdev->lock, flags);
+	if (cdev->config)
+		send_configured = true;
+	if (gi->connected != gi->sw_connected) {
+		if (gi->connected)
+			send_connected = true;
+		else
+			send_disconnected = true;
+		gi->sw_connected = gi->connected;
+	}
+	spin_unlock_irqrestore(&cdev->lock, flags);
+
+	if (send_connected)
+		kobject_uevent_env(&gi->dev->kobj, KOBJ_CHANGE, connected);
+	if (send_configured)
+		kobject_uevent_env(&gi->dev->kobj, KOBJ_CHANGE, configured);
+	if (send_disconnected)
+		kobject_uevent_env(&gi->dev->kobj, KOBJ_CHANGE, disconnected);
+}
+
+static int android_device_create(struct gadget_info *gi)
+{
+	INIT_WORK(&gi->work, android_work);
+	gi->dev = device_create_with_groups(&android_usb_class, NULL,
+					    MKDEV(0, 0), gi, android_usb_groups,
+					    "android%d", android_usb_index++);
+	if (IS_ERR(gi->dev)) {
+		int ret = PTR_ERR(gi->dev);
+
+		gi->dev = NULL;
+		return ret;
+	}
+
+	return 0;
+}
+
+static void android_device_destroy(struct gadget_info *gi)
+{
+	if (!gi->dev)
+		return;
+
+	cancel_work_sync(&gi->work);
+	device_unregister(gi->dev);
+	gi->dev = NULL;
+}
+
+static void android_set_connected(struct gadget_info *gi, bool connected)
+{
+	if (gi->dev && gi->connected != connected) {
+		gi->connected = connected;
+		schedule_work(&gi->work);
+	}
+}
+
+static void android_configured(struct gadget_info *gi,
+			       const struct usb_ctrlrequest *ctrl)
+{
+	if (gi->dev && ctrl->bRequest == USB_REQ_SET_CONFIGURATION &&
+	    gi->cdev.config)
+		schedule_work(&gi->work);
+}
+#else
+static inline int android_device_create(struct gadget_info *gi)
+{
+	return 0;
+}
+
+static inline void android_device_destroy(struct gadget_info *gi)
+{
+}
+
+static inline void android_set_connected(struct gadget_info *gi, bool connected)
+{
+}
+
+static inline void android_configured(struct gadget_info *gi,
+				      const struct usb_ctrlrequest *ctrl)
+{
+}
+#endif
+
 static int configfs_composite_setup(struct usb_gadget *gadget,
 		const struct usb_ctrlrequest *ctrl)
 {
@@ -1875,7 +2005,9 @@ static int configfs_composite_setup(struct usb_gadget *gadget,
 		return 0;
 	}
 
+	android_set_connected(gi, true);
 	ret = composite_setup(gadget, ctrl);
+	android_configured(gi, ctrl);
 	spin_unlock_irqrestore(&gi->spinlock, flags);
 	return ret;
 }
@@ -1898,6 +2030,7 @@ static void configfs_composite_disconnect(struct usb_gadget *gadget)
 		return;
 	}
 
+	android_set_connected(gi, false);
 	composite_disconnect(gadget);
 	spin_unlock_irqrestore(&gi->spinlock, flags);
 }
@@ -1920,6 +2053,7 @@ static void configfs_composite_reset(struct usb_gadget *gadget)
 		return;
 	}
 
+	android_set_connected(gi, false);
 	composite_reset(gadget);
 	spin_unlock_irqrestore(&gi->spinlock, flags);
 }
@@ -2047,7 +2181,13 @@ static struct config_group *gadgets_make(
 	if (!gi->composite.gadget_driver.function)
 		goto out_free_driver_name;
 
+	if (android_device_create(gi))
+		goto out_free_function;
+
 	return &gi->group;
+
+out_free_function:
+	kfree(gi->composite.gadget_driver.function);
 
 out_free_driver_name:
 	kfree(gi->composite.gadget_driver.driver.name);
@@ -2058,6 +2198,7 @@ err:
 
 static void gadgets_drop(struct config_group *group, struct config_item *item)
 {
+	android_device_destroy(to_gadget_info(item));
 	config_item_put(item);
 }
 
@@ -2098,12 +2239,22 @@ static int __init gadget_cfs_init(void)
 	config_group_init(&gadget_subsys.su_group);
 
 	ret = configfs_register_subsystem(&gadget_subsys);
+#ifdef CONFIG_USB_CONFIGFS_UEVENT
+	if (!ret) {
+		ret = class_register(&android_usb_class);
+		if (ret)
+			configfs_unregister_subsystem(&gadget_subsys);
+	}
+#endif
 	return ret;
 }
 module_init(gadget_cfs_init);
 
 static void __exit gadget_cfs_exit(void)
 {
+#ifdef CONFIG_USB_CONFIGFS_UEVENT
+	class_unregister(&android_usb_class);
+#endif
 	configfs_unregister_subsystem(&gadget_subsys);
 }
 module_exit(gadget_cfs_exit);
