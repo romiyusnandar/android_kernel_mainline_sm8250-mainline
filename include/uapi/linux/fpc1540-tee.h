@@ -11,7 +11,7 @@ struct fpc_tee_cmd {
 	__s32 status;
 };
 
-#define FPC_TEE_IOC_MAGIC	'F'
+#define FPC_TEE_IOC_MAGIC	0xBB
 #define FPC_TEE_IOC_POWER	_IOW(FPC_TEE_IOC_MAGIC, 0, __u32)
 #define FPC_TEE_IOC_RESET	_IO(FPC_TEE_IOC_MAGIC, 1)
 #define FPC_TEE_IOC_CMD		_IOWR(FPC_TEE_IOC_MAGIC, 2, struct fpc_tee_cmd)
