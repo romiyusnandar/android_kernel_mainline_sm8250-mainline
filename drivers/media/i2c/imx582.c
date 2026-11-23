@@ -1207,17 +1207,18 @@ static int imx582_resume(struct device *dev)
 		dev_err(dev, "failed to enable regulators: %d\n", ret);
 		return ret;
 	}
-
-	gpiod_set_value_cansleep(imx582->reset_gpio, 0);
+	usleep_range(1000, 1100);
 
 	ret = clk_prepare_enable(imx582->mclk);
 	if (ret) {
 		dev_err(dev, "failed to enable mclk: %d\n", ret);
-		gpiod_set_value_cansleep(imx582->reset_gpio, 1);
 		regulator_bulk_disable(ARRAY_SIZE(imx582->supplies),
 				       imx582->supplies);
 		return ret;
 	}
+	usleep_range(1000, 1100);
+
+	gpiod_set_value_cansleep(imx582->reset_gpio, 0);
 	usleep_range(12000, 13000);
 
 	return 0;
@@ -1366,9 +1367,7 @@ static int imx582_probe(struct i2c_client *client)
 		goto error_vreg_disable;
 	}
 
-	usleep_range(10000, 11000);
-
-	gpiod_set_value_cansleep(imx582->reset_gpio, 0);
+	usleep_range(1000, 1100);
 
 	imx582->mclk = devm_clk_get(&client->dev, "mclk");
 	if (IS_ERR(imx582->mclk)) {
@@ -1382,6 +1381,9 @@ static int imx582_probe(struct i2c_client *client)
 		dev_err_probe(&client->dev, ret, "failed to enable mclk");
 		goto error_vreg_disable;
 	}
+	usleep_range(1000, 1100);
+
+	gpiod_set_value_cansleep(imx582->reset_gpio, 0);
 	usleep_range(12000, 13000);
 
 	/* Check module identity */
