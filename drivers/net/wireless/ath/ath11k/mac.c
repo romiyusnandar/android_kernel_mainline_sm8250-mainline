@@ -8,6 +8,7 @@
 #include <net/cfg80211.h>
 #include <linux/etherdevice.h>
 #include <linux/bitfield.h>
+#include <linux/hex.h>
 #include <linux/inetdevice.h>
 #include <net/if_inet6.h>
 #include <net/ipv6.h>
@@ -10703,6 +10704,37 @@ err:
 	return ret;
 }
 
+static void ath11k_mac_read_mac_file(struct ath11k_base *ab, u8 *mac_addr)
+{
+	const struct firmware *fw;
+	const char *p, *end, *eol, *eq;
+	u8 addr[ETH_ALEN];
+
+	fw = ath11k_core_firmware_request(ab, ATH11K_MAC_FILE);
+	if (IS_ERR(fw))
+		return;
+
+	p = fw->data;
+	end = p + fw->size;
+	while (p < end) {
+		eol = memchr(p, '\n', end - p);
+		if (!eol)
+			eol = end;
+		eq = memchr(p, '=', eol - p);
+		if (eq && eol - eq > ETH_ALEN * 2 &&
+		    !hex2bin(addr, eq + 1, ETH_ALEN) &&
+		    is_valid_ether_addr(addr)) {
+			ether_addr_copy(mac_addr, addr);
+			ath11k_info(ab, "mac address %pM from %s\n", addr,
+				    ATH11K_MAC_FILE);
+			break;
+		}
+		p = eol + 1;
+	}
+
+	release_firmware(fw);
+}
+
 int ath11k_mac_register(struct ath11k_base *ab)
 {
 	struct ath11k *ar;
@@ -10723,6 +10755,8 @@ int ath11k_mac_register(struct ath11k_base *ab)
 		return ret;
 
 	device_get_mac_address(ab->dev, mac_addr);
+	if (is_zero_ether_addr(mac_addr))
+		ath11k_mac_read_mac_file(ab, mac_addr);
 
 	for (i = 0; i < ab->num_radios; i++) {
 		pdev = &ab->pdevs[i];
