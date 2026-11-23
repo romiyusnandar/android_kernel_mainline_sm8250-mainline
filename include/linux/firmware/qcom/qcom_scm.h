@@ -138,8 +138,18 @@ int qcom_scm_shm_bridge_create(u64 pfn_and_ns_perm_flags,
 			       u64 ns_vmids, u64 *handle);
 int qcom_scm_shm_bridge_delete(u64 handle);
 
+struct qcom_scm_qseecom_listener {
+	u32 id;
+	void *buffer;
+	size_t size;
+	int (*callback)(void *buffer, size_t size, void *data);
+	void *data;
+};
+
 #ifdef CONFIG_QCOM_QSEECOM
 
+int qcom_scm_qseecom_listener_register(struct qcom_scm_qseecom_listener *listener);
+int qcom_scm_qseecom_listener_unregister(struct qcom_scm_qseecom_listener *listener);
 int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id);
 int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
 			      void *rsp, size_t rsp_size);
@@ -150,6 +160,16 @@ int qcom_scm_qseecom_services_image_load(phys_addr_t image, size_t mdt_len,
 					 size_t img_len);
 
 #else /* CONFIG_QCOM_QSEECOM */
+
+static inline int qcom_scm_qseecom_listener_register(struct qcom_scm_qseecom_listener *listener)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int qcom_scm_qseecom_listener_unregister(struct qcom_scm_qseecom_listener *listener)
+{
+	return -EOPNOTSUPP;
+}
 
 static inline int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
 {

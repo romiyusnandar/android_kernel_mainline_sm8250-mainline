@@ -20,6 +20,7 @@
 #include <linux/interconnect.h>
 #include <linux/interrupt.h>
 #include <linux/kstrtox.h>
+#include <linux/list.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
@@ -30,6 +31,7 @@
 #include <linux/reset-controller.h>
 #include <linux/remoteproc.h>
 #include <linux/sizes.h>
+#include <linux/slab.h>
 #include <linux/types.h>
 
 #include <dt-bindings/interrupt-controller/arm-gic.h>
@@ -2015,6 +2017,14 @@ static int qcom_scm_find_dload_address(struct device *dev, u64 *addr)
 /* Lock for QSEECOM SCM call executions */
 static DEFINE_MUTEX(qcom_scm_qseecom_call_lock);
 
+struct qcom_scm_qseecom_listener_entry {
+	struct list_head node;
+	struct qcom_scm_qseecom_listener *listener;
+};
+
+static LIST_HEAD(qcom_scm_qseecom_listeners);
+static bool qcom_scm_qseecom_blocked;
+
 static int __qcom_scm_qseecom_call(const struct qcom_scm_desc *desc,
 				   struct qcom_scm_qseecom_resp *res)
 {
@@ -2052,40 +2062,143 @@ static int __qcom_scm_qseecom_call(const struct qcom_scm_desc *desc,
 static int qcom_scm_qseecom_call(const struct qcom_scm_desc *desc,
 				 struct qcom_scm_qseecom_resp *res)
 {
-	int status;
-
-	/*
-	 * Note: Multiple QSEECOM SCM calls should not be executed same time,
-	 * so lock things here. This needs to be extended to callback/listener
-	 * handling when support for that is implemented.
-	 */
+	struct qcom_scm_qseecom_listener_entry *entry;
+	struct qcom_scm_desc reply = {
+		.owner = QSEECOM_TZ_OWNER_QSEE_OS,
+		.svc = 2,
+		.cmd = 3,
+		.arginfo = QCOM_SCM_ARGS(2, QCOM_SCM_VAL, QCOM_SCM_VAL),
+	};
+	unsigned int callbacks = 0;
+	int status, result;
 
 	mutex_lock(&qcom_scm_qseecom_call_lock);
-	status = __qcom_scm_qseecom_call(desc, res);
-	mutex_unlock(&qcom_scm_qseecom_call_lock);
-
-	dev_dbg(__scm->dev, "%s: owner=%x, svc=%x, cmd=%x, result=%lld, type=%llx, data=%llx\n",
-		__func__, desc->owner, desc->svc, desc->cmd, res->result,
-		res->resp_type, res->data);
-
-	if (status) {
-		dev_err(__scm->dev, "qseecom: scm call failed with error %d\n", status);
-		return status;
+	if (qcom_scm_qseecom_blocked) {
+		status = -EBUSY;
+		goto unlock;
 	}
+	status = __qcom_scm_qseecom_call(desc, res);
+	while (!status && res->result == QSEECOM_RESULT_INCOMPLETE) {
+		if (callbacks++ >= 64) {
+			status = -ELOOP;
+			break;
+		}
+		result = -ENODEV;
+		reply.args[0] = res->data;
+		list_for_each_entry(entry, &qcom_scm_qseecom_listeners, node) {
+			struct qcom_scm_qseecom_listener *listener = entry->listener;
 
-	/*
-	 * TODO: Handle incomplete and blocked calls:
-	 *
-	 * Incomplete and blocked calls are not supported yet. Some devices
-	 * and/or commands require those, some don't. Let's warn about them
-	 * prominently in case someone attempts to try these commands with a
-	 * device/command combination that isn't supported yet.
-	 */
-	WARN_ON(res->result == QSEECOM_RESULT_INCOMPLETE);
-	WARN_ON(res->result == QSEECOM_RESULT_BLOCKED_ON_LISTENER);
-
-	return 0;
+			if (listener->id != res->data)
+				continue;
+			dma_rmb();
+			result = listener->callback(listener->buffer, listener->size,
+						    listener->data);
+			dma_wmb();
+			break;
+		}
+		reply.args[1] = result ? U32_MAX : 0;
+		status = __qcom_scm_qseecom_call(&reply, res);
+	}
+	if (res->result == QSEECOM_RESULT_INCOMPLETE ||
+	    res->result == QSEECOM_RESULT_BLOCKED_ON_LISTENER) {
+		qcom_scm_qseecom_blocked = true;
+		dev_err(__scm->dev, "qseecom: transaction remains blocked, reboot required\n");
+		if (!status)
+			status = -EBUSY;
+	}
+unlock:
+	mutex_unlock(&qcom_scm_qseecom_call_lock);
+	if (status)
+		dev_err(__scm->dev, "qseecom: scm call failed with error %d\n", status);
+	return status;
 }
+
+static int qcom_scm_qseecom_listener_cmd(struct qcom_scm_qseecom_listener *listener, u32 cmd)
+{
+	struct qcom_scm_desc desc = {
+		.owner = QSEECOM_TZ_OWNER_QSEE_OS,
+		.svc = 2,
+		.cmd = cmd,
+	};
+	struct qcom_scm_qseecom_resp res = {};
+	int ret;
+
+	desc.args[0] = listener->id;
+	if (cmd == 2) {
+		desc.arginfo = QCOM_SCM_ARGS(1, QCOM_SCM_VAL);
+	} else {
+		desc.arginfo = QCOM_SCM_ARGS(3, QCOM_SCM_VAL, QCOM_SCM_RW, QCOM_SCM_VAL);
+		desc.args[1] = qcom_tzmem_to_phys(listener->buffer);
+		desc.args[2] = listener->size;
+	}
+	ret = __qcom_scm_qseecom_call(&desc, &res);
+	if (ret)
+		return ret;
+	return res.result == QSEECOM_RESULT_SUCCESS ? 0 : -EIO;
+}
+
+int qcom_scm_qseecom_listener_register(struct qcom_scm_qseecom_listener *listener)
+{
+	struct qcom_scm_qseecom_listener_entry *entry, *existing;
+	int ret;
+
+	if (!listener || !listener->buffer || !listener->callback ||
+	    !listener->size || listener->size > U32_MAX ||
+	    !qcom_tzmem_to_phys(listener->buffer))
+		return -EINVAL;
+	entry = kzalloc_obj(*entry);
+	if (!entry)
+		return -ENOMEM;
+	entry->listener = listener;
+	mutex_lock(&qcom_scm_qseecom_call_lock);
+	if (qcom_scm_qseecom_blocked) {
+		ret = -EBUSY;
+		goto out;
+	}
+	list_for_each_entry(existing, &qcom_scm_qseecom_listeners, node) {
+		if (existing->listener->id == listener->id) {
+			ret = -EEXIST;
+			goto out;
+		}
+	}
+	ret = qcom_scm_qseecom_listener_cmd(listener, 6);
+	if (ret == -EOPNOTSUPP)
+		ret = qcom_scm_qseecom_listener_cmd(listener, 1);
+	if (!ret)
+		list_add_tail(&entry->node, &qcom_scm_qseecom_listeners);
+out:
+	mutex_unlock(&qcom_scm_qseecom_call_lock);
+	if (ret)
+		kfree(entry);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(qcom_scm_qseecom_listener_register);
+
+int qcom_scm_qseecom_listener_unregister(struct qcom_scm_qseecom_listener *listener)
+{
+	struct qcom_scm_qseecom_listener_entry *entry;
+	int ret = -ENOENT;
+
+	mutex_lock(&qcom_scm_qseecom_call_lock);
+	if (qcom_scm_qseecom_blocked) {
+		ret = -EBUSY;
+		goto out;
+	}
+	list_for_each_entry(entry, &qcom_scm_qseecom_listeners, node) {
+		if (entry->listener != listener)
+			continue;
+		ret = qcom_scm_qseecom_listener_cmd(listener, 2);
+		if (!ret) {
+			list_del(&entry->node);
+			kfree(entry);
+		}
+		break;
+	}
+out:
+	mutex_unlock(&qcom_scm_qseecom_call_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(qcom_scm_qseecom_listener_unregister);
 
 /**
  * qcom_scm_qseecom_get_version() - Query the QSEECOM version.
