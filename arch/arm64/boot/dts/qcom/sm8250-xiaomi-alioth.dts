@@ -180,6 +180,11 @@
 			no-map;
 		};
 
+		xbl_uefi_log_mem: memory@80880000 {
+			reg = <0x0 0x80880000 0x0 0x14000>;
+			no-map;
+		};
+
 		slpi_mem: slpi@88c00000 {
 			reg = <0x0 0x88c00000 0x0 0x2f00000>;
 			no-map;
@@ -206,6 +211,11 @@
 			record-size = <0x100000>;
 			console-size = <0x100000>;
 			pmsg-size = <0x100000>;
+			no-map;
+		};
+
+		disp_rdump_mem: memory@b0400000 {
+			reg = <0x0 0xb0400000 0x0 0x200000>;
 			no-map;
 		};
 	};
