@@ -397,6 +397,7 @@ struct q6afe {
 	struct list_head port_list;
 	spinlock_t port_list_lock;
 	u32 vote_handle[Q6AFE_LPASS_CORE_HW_DCODEC_BLOCK + 1];
+	bool wait_vote;
 };
 
 struct afe_port_cmd_device_start {
@@ -1022,10 +1023,13 @@ static int q6afe_callback(struct apr_device *adev, const struct apr_resp_pkt *da
 	switch (hdr->opcode) {
 	case APR_BASIC_RSP_RESULT: {
 		res = data->payload;
-		if (res->status) {
+		if (res->status && afe->wait_vote &&
+		    res->opcode == AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST)
+			dev_dbg(afe->dev, "cmd = 0x%x returned error = 0x%x\n",
+				res->opcode, res->status);
+		else if (res->status)
 			dev_err(afe->dev, "cmd = 0x%x returned error = 0x%x\n",
 				res->opcode, res->status);
-		}
 		switch (res->opcode) {
 		case AFE_PORT_CMD_SET_PARAM_V2:
 		case AFE_PORT_CMD_DEVICE_STOP:
@@ -1121,8 +1125,9 @@ static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt,
 	if (!ret) {
 		ret = -ETIMEDOUT;
 	} else if (result->status > 0) {
-		dev_err(afe->dev, "DSP returned error[%x]\n",
-			result->status);
+		if (!afe->wait_vote)
+			dev_err(afe->dev, "DSP returned error[%x]\n",
+				result->status);
 		ret = -EINVAL;
 	} else {
 		ret = 0;
@@ -2010,19 +2015,27 @@ EXPORT_SYMBOL(q6afe_vote_lpass_core_hw);
 static int q6afe_wait_for_lpass_hw_vote(struct q6afe *afe)
 {
 	unsigned long timeout = jiffies + msecs_to_jiffies(TIMEOUT_MS);
+	unsigned int tries = 0;
 	u32 handle;
+	int ret = -ETIMEDOUT;
 
+	afe->wait_vote = true;
 	do {
+		tries++;
 		if (!__q6afe_vote_lpass_core_hw(afe, Q6AFE_LPASS_CORE_HW_MACRO_BLOCK,
 						"q6afe", &handle)) {
 			__q6afe_unvote_lpass_core_hw(afe, Q6AFE_LPASS_CORE_HW_MACRO_BLOCK,
 						     handle);
-			return 0;
+			ret = 0;
+			break;
 		}
 		msleep(20);
 	} while (time_before(jiffies, timeout));
+	afe->wait_vote = false;
 
-	return -ETIMEDOUT;
+	if (!ret)
+		dev_dbg(afe->dev, "LPASS hardware vote accepted after %u tries\n", tries);
+	return ret;
 }
 
 static int q6afe_probe(struct apr_device *adev)
