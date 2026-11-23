@@ -3144,7 +3144,7 @@
 						compatible = "qcom,fastrpc-compute-cb";
 						reg = <3>;
 						iommus = <&apps_smmu 0x0543 0x0>;
-						/* note: shared-cb = <4> in downstream */
+						qcom,nsessions = <4>;
 					};
 				};
 			};
