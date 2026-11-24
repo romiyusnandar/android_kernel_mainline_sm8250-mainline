@@ -18,6 +18,7 @@
 #include <drm/drm_modes.h>
 #include <drm/drm_panel.h>
 
+
 struct ams667xx01 {
 	struct drm_panel panel;
 	struct drm_connector *connector;
@@ -27,7 +28,8 @@ struct ams667xx01 {
 	struct gpio_desc *reset_gpio;
 	struct mutex lock;
 	bool prepared;
-	bool dimming;
+	bool hbm_forced;
+	u8 wrctrl;
 };
 
 struct ams667xx01_size {
@@ -288,7 +290,7 @@ static int ams667xx01_prepare(struct drm_panel *panel)
 		return ret;
 	}
 
-	ctx->dimming = false;
+	ctx->wrctrl = 0x20;
 	ctx->prepared = true;
 
 	return 0;
@@ -383,6 +385,49 @@ static int ams667xx01_unprepare(struct drm_panel *panel)
 	return 0;
 }
 
+static struct ams667xx01 *disp_param_ctx;
+
+static ssize_t disp_param_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%d\n",
+			  disp_param_ctx && disp_param_ctx->hbm_forced);
+}
+
+static ssize_t disp_param_store(struct device *dev,
+				struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct ams667xx01 *ctx = disp_param_ctx;
+	unsigned int param;
+	int ret;
+
+	ret = kstrtouint(buf, 0, &param);
+	if (ret)
+		return ret;
+
+	if (!ctx)
+		return -ENODEV;
+
+	switch (param & 0xf0000) {
+	case 0x10000:
+		scoped_guard(mutex, &ctx->lock)
+			ctx->hbm_forced = true;
+		break;
+	case 0xf0000:
+		scoped_guard(mutex, &ctx->lock)
+			ctx->hbm_forced = false;
+		break;
+	default:
+		return count;
+	}
+
+	ret = backlight_update_status(ctx->panel.backlight);
+
+	return ret < 0 ? ret : count;
+}
+static DEVICE_ATTR_RW(disp_param);
+
 static int ams667xx01_get_modes(struct drm_panel *panel,
 					   struct drm_connector *connector)
 {
@@ -425,6 +470,10 @@ static int ams667xx01_get_modes(struct drm_panel *panel,
 	connector->display_info.bpc = ctx->desc->bpc;
 	ctx->connector = connector;
 
+	if (!disp_param_ctx && connector->kdev &&
+	    !device_create_file(connector->kdev, &dev_attr_disp_param))
+		disp_param_ctx = ctx;
+
 	return count;
 }
 
@@ -442,22 +491,35 @@ static int ams667xx01_bl_update_status(struct backlight_device *bl)
 	struct mipi_dsi_device *dsi = bl_get_data(bl);
 	struct ams667xx01 *ctx = mipi_dsi_get_drvdata(dsi);
 	u16 brightness = backlight_get_brightness(bl);
-	int ret;
+	bool ctrl_first;
+	u8 wrctrl;
+	int ret = 0;
 
 	guard(mutex)(&ctx->lock);
 
 	if (!ctx->prepared)
 		return 0;
 
+	if (brightness)
+		wrctrl = ctx->hbm_forced ? 0xe8 : 0x28;
+	else
+		wrctrl = ctx->wrctrl == 0xe8 ? 0x28 : ctx->wrctrl;
+
+	ctrl_first = wrctrl != ctx->wrctrl &&
+		     (wrctrl == 0xe8 || ctx->wrctrl == 0xe8);
+
 	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 
-	ret = mipi_dsi_dcs_set_display_brightness_large(dsi, brightness);
-	if (ret >= 0 && brightness && !ctx->dimming) {
+	if (ctrl_first)
 		ret = mipi_dsi_dcs_write(dsi, MIPI_DCS_WRITE_CONTROL_DISPLAY,
-					 (u8[]){ 0x28 }, 1);
-		if (ret >= 0)
-			ctx->dimming = true;
-	}
+					 &wrctrl, 1);
+	if (ret >= 0)
+		ret = mipi_dsi_dcs_set_display_brightness_large(dsi, brightness);
+	if (ret >= 0 && !ctrl_first && wrctrl != ctx->wrctrl)
+		ret = mipi_dsi_dcs_write(dsi, MIPI_DCS_WRITE_CONTROL_DISPLAY,
+					 &wrctrl, 1);
+	if (ret >= 0)
+		ctx->wrctrl = wrctrl;
 
 	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
 
@@ -478,7 +540,7 @@ ams667xx01_create_backlight(struct mipi_dsi_device *dsi)
 		.max_brightness = 2047,
 	};
 
-	return devm_backlight_device_register(dev, dev_name(dev), dev, dsi,
+	return devm_backlight_device_register(dev, "panel0-backlight", dev, dsi,
 						  &ams667xx01_bl_ops, &props);
 }
 
