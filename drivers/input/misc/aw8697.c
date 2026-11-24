@@ -8,6 +8,7 @@
 #include <linux/bitfield.h>
 #include <linux/bits.h>
 #include <linux/delay.h>
+#include <linux/firmware.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/input.h>
@@ -18,6 +19,8 @@
 #include <linux/pm.h>
 #include <linux/regmap.h>
 #include <linux/types.h>
+#include <linux/uaccess.h>
+#include <linux/unaligned.h>
 #include <linux/workqueue.h>
 
 #define AW8697_ID_REG				0x00
@@ -59,6 +62,7 @@
 #define AW8697_WAVLOOP1_REG			0x0f
 #define AW8697_WAVLOOP1_SEQ1_MASK		GENMASK(7, 4)
 #define AW8697_WAVLOOP_INFINITE			0x0f
+#define AW8697_WAVLOOP_ONCE			0
 
 #define AW8697_DBGCTRL_REG			0x20
 #define AW8697_DBGCTRL_INT_MODE_EDGE		BIT(2)
@@ -141,15 +145,32 @@
 #define AW8697_TRIM_STEPS_PER_UNIT		400
 
 #define AW8697_RAM_BASE_ADDR			0x800
+#define AW8697_RAM_END_ADDR			0x1fff
+#define AW8697_RAM_CHUNK			128
+#define AW8697_FW_NAME				"aw8697_haptic.bin"
+#define AW8697_FW_MAX_WAVES			64
+#define AW8697_FF_EFFECTS			16
 #define AW8697_GAIN_MAX				0x80
+
+struct aw8697_effect {
+	u16 level;
+	s16 wave;
+	u16 length;
+};
 
 struct aw8697_data {
 	struct work_struct play_work;
+	struct delayed_work stop_work;
 	struct device *dev;
 	struct input_dev *input_dev;
 	struct regmap *regmap;
 	struct gpio_desc *reset_gpio;
+	struct aw8697_effect effects[AW8697_FF_EFFECTS];
+	unsigned int num_waves;
+	u8 rumble_wave;
 	u16 level;
+	u8 wave;
+	bool loop;
 	bool suspended;
 };
 
@@ -175,20 +196,7 @@ static const u8 aw8697_waveform[] = {
 	0xf0, 0xf1, 0xf3, 0xf4, 0xf6, 0xf8, 0xf9, 0xfb, 0xfd, 0xfe,
 };
 
-struct aw8697_sram_header {
-	u8 version;
-	__be16 start_address;
-	__be16 end_address;
-} __packed;
-
-static const struct aw8697_sram_header aw8697_sram_header = {
-	.version = 0x01,
-	.start_address = cpu_to_be16(AW8697_RAM_BASE_ADDR +
-				     sizeof(struct aw8697_sram_header)),
-	.end_address = cpu_to_be16(AW8697_RAM_BASE_ADDR +
-				   sizeof(struct aw8697_sram_header) +
-				   ARRAY_SIZE(aw8697_waveform) - 1),
-};
+#define AW8697_RAM_VERSION			0x01
 
 static int aw8697_stop(struct aw8697_data *haptics)
 {
@@ -214,7 +222,7 @@ static int aw8697_stop(struct aw8697_data *haptics)
 	return 0;
 }
 
-static int aw8697_play(struct aw8697_data *haptics)
+static int aw8697_play(struct aw8697_data *haptics, u16 level, u8 wave, bool loop)
 {
 	int err;
 
@@ -224,7 +232,7 @@ static int aw8697_play(struct aw8697_data *haptics)
 
 	err = regmap_update_bits(haptics->regmap, AW8697_WAVSEQ1_REG,
 				 AW8697_WAVSEQ_WAV_MASK,
-				 FIELD_PREP(AW8697_WAVSEQ_WAV_MASK, 1));
+				 FIELD_PREP(AW8697_WAVSEQ_WAV_MASK, wave));
 	if (err)
 		return err;
 
@@ -236,12 +244,13 @@ static int aw8697_play(struct aw8697_data *haptics)
 	err = regmap_update_bits(haptics->regmap, AW8697_WAVLOOP1_REG,
 				 AW8697_WAVLOOP1_SEQ1_MASK,
 				 FIELD_PREP(AW8697_WAVLOOP1_SEQ1_MASK,
-					    AW8697_WAVLOOP_INFINITE));
+					    loop ? AW8697_WAVLOOP_INFINITE :
+						   AW8697_WAVLOOP_ONCE));
 	if (err)
 		return err;
 
 	err = regmap_write(haptics->regmap, AW8697_DATDBG_REG,
-			   haptics->level * AW8697_GAIN_MAX / U16_MAX);
+			   level * AW8697_GAIN_MAX / U16_MAX);
 	if (err)
 		return err;
 
@@ -255,20 +264,25 @@ static int aw8697_play(struct aw8697_data *haptics)
 	if (err)
 		return err;
 
-	err = regmap_set_bits(haptics->regmap, AW8697_GO_REG, AW8697_GO);
-	if (err)
-		return err;
-
-	return 0;
+	return regmap_set_bits(haptics->regmap, AW8697_GO_REG, AW8697_GO);
 }
 
 static void aw8697_play_work(struct work_struct *work)
 {
 	struct aw8697_data *haptics = container_of(work, struct aw8697_data, play_work);
+	u16 level;
+	u8 wave;
+	bool loop;
 	int err;
 
-	if (haptics->level)
-		err = aw8697_play(haptics);
+	scoped_guard(spinlock_irq, &haptics->input_dev->event_lock) {
+		level = haptics->level;
+		wave = haptics->wave;
+		loop = haptics->loop;
+	}
+
+	if (level)
+		err = aw8697_play(haptics, level, wave, loop);
 	else
 		err = aw8697_stop(haptics);
 
@@ -276,20 +290,74 @@ static void aw8697_play_work(struct work_struct *work)
 		dev_err(haptics->dev, "Failed to set playback state: %d\n", err);
 }
 
-static int aw8697_play_effect(struct input_dev *dev, void *data,
-			      struct ff_effect *effect)
+static void aw8697_stop_work(struct work_struct *work)
+{
+	struct aw8697_data *haptics = container_of(to_delayed_work(work),
+						   struct aw8697_data, stop_work);
+
+	scoped_guard(spinlock_irq, &haptics->input_dev->event_lock)
+		haptics->level = 0;
+
+	schedule_work(&haptics->play_work);
+}
+
+static int aw8697_upload_effect(struct input_dev *dev, struct ff_effect *effect,
+				struct ff_effect *old)
 {
 	struct aw8697_data *haptics = input_get_drvdata(dev);
-	u16 level;
+	struct aw8697_effect *e = &haptics->effects[effect->id];
+	s16 wave;
 
-	level = effect->u.rumble.strong_magnitude;
-	if (!level)
-		level = effect->u.rumble.weak_magnitude;
+	switch (effect->type) {
+	case FF_RUMBLE:
+		e->level = effect->u.rumble.strong_magnitude ?:
+			   effect->u.rumble.weak_magnitude;
+		e->wave = -1;
+		break;
+	case FF_PERIODIC:
+		if (effect->u.periodic.waveform != FF_CUSTOM ||
+		    effect->u.periodic.custom_len < 1)
+			return -EINVAL;
+		if (copy_from_user(&wave, effect->u.periodic.custom_data,
+				   sizeof(wave)))
+			return -EFAULT;
+		if (wave < 0 || wave >= haptics->num_waves)
+			return -EINVAL;
+		e->level = min_t(u32, abs(effect->u.periodic.magnitude) * 2,
+				 U16_MAX);
+		e->wave = wave;
+		break;
+	default:
+		return -EINVAL;
+	}
 
-	if (haptics->suspended || haptics->level == level)
+	e->length = effect->replay.length;
+
+	return 0;
+}
+
+static int aw8697_playback(struct input_dev *dev, int effect_id, int value)
+{
+	struct aw8697_data *haptics = input_get_drvdata(dev);
+	struct aw8697_effect *e = &haptics->effects[effect_id];
+
+	if (haptics->suspended)
 		return 0;
 
-	haptics->level = level;
+	if (value) {
+		haptics->level = e->level;
+		haptics->loop = e->wave < 0;
+		haptics->wave = e->wave < 0 ? haptics->rumble_wave : e->wave + 1;
+		if (e->length)
+			mod_delayed_work(system_wq, &haptics->stop_work,
+					 msecs_to_jiffies(e->length));
+		else
+			cancel_delayed_work(&haptics->stop_work);
+	} else {
+		haptics->level = 0;
+		cancel_delayed_work(&haptics->stop_work);
+	}
+
 	schedule_work(&haptics->play_work);
 
 	return 0;
@@ -299,6 +367,7 @@ static void aw8697_halt(struct aw8697_data *haptics)
 {
 	int err;
 
+	cancel_delayed_work_sync(&haptics->stop_work);
 	cancel_work_sync(&haptics->play_work);
 	haptics->level = 0;
 
@@ -371,8 +440,104 @@ static int aw8697_hw_init(struct aw8697_data *haptics)
 	return 0;
 }
 
-static int aw8697_ram_init(struct aw8697_data *haptics)
+static int aw8697_ram_build(struct aw8697_data *haptics, const u8 *ram,
+			    size_t ram_len, unsigned int num_waves, u8 **out,
+			    size_t *out_len)
 {
+	size_t hdr_len = 1 + 4 * (num_waves + 1);
+	size_t data_len = ARRAY_SIZE(aw8697_waveform);
+	unsigned int i, addr;
+	u8 *img, *p;
+
+	for (i = 0; i < num_waves; i++)
+		data_len += get_unaligned_be16(ram + 3 + 4 * i) -
+			    get_unaligned_be16(ram + 1 + 4 * i) + 1;
+
+	if (AW8697_RAM_BASE_ADDR + hdr_len + data_len - 1 > AW8697_RAM_END_ADDR)
+		return -EFBIG;
+
+	img = kzalloc(hdr_len + data_len, GFP_KERNEL);
+	if (!img)
+		return -ENOMEM;
+
+	img[0] = num_waves ? ram[0] : AW8697_RAM_VERSION;
+	addr = AW8697_RAM_BASE_ADDR + hdr_len;
+	p = img + hdr_len;
+
+	for (i = 0; i <= num_waves; i++) {
+		const u8 *src = aw8697_waveform;
+		size_t len = ARRAY_SIZE(aw8697_waveform);
+
+		if (i < num_waves) {
+			unsigned int start = get_unaligned_be16(ram + 1 + 4 * i);
+			unsigned int end = get_unaligned_be16(ram + 3 + 4 * i);
+
+			src = ram + start - AW8697_RAM_BASE_ADDR;
+			len = end - start + 1;
+		}
+
+		put_unaligned_be16(addr, img + 1 + 4 * i);
+		put_unaligned_be16(addr + len - 1, img + 3 + 4 * i);
+		memcpy(p, src, len);
+		p += len;
+		addr += len;
+	}
+
+	*out = img;
+	*out_len = hdr_len + data_len;
+
+	return 0;
+}
+
+static int aw8697_fw_parse(struct aw8697_data *haptics, const struct firmware *fw,
+			   const u8 **ram, size_t *ram_len)
+{
+	const u8 *data = fw->data;
+	unsigned int first, n, i;
+	u16 sum = 0;
+	size_t len;
+
+	if (fw->size < 9)
+		return -EINVAL;
+
+	for (i = 2; i < fw->size; i++)
+		sum += data[i];
+
+	if (sum != get_unaligned_be16(data))
+		return -EBADMSG;
+
+	if (get_unaligned_be16(data + 2) != AW8697_RAM_BASE_ADDR)
+		return -EINVAL;
+
+	*ram = data + 4;
+	len = fw->size - 4;
+	first = get_unaligned_be16(*ram + 1);
+	if (first < AW8697_RAM_BASE_ADDR + 5)
+		return -EINVAL;
+
+	n = (first - AW8697_RAM_BASE_ADDR - 1) / 4;
+	if (!n || n > AW8697_FW_MAX_WAVES ||
+	    first != AW8697_RAM_BASE_ADDR + 1 + 4 * n || 1 + 4 * n > len)
+		return -EINVAL;
+
+	for (i = 0; i < n; i++) {
+		unsigned int start = get_unaligned_be16(*ram + 1 + 4 * i);
+		unsigned int end = get_unaligned_be16(*ram + 3 + 4 * i);
+
+		if (start < first || end < start ||
+		    end >= AW8697_RAM_BASE_ADDR + len)
+			return -EINVAL;
+	}
+
+	*ram_len = len;
+	haptics->num_waves = n;
+
+	return 0;
+}
+
+static int aw8697_ram_write(struct aw8697_data *haptics, const u8 *img, size_t len)
+{
+	size_t off;
 	int err;
 
 	err = regmap_set_bits(haptics->regmap, AW8697_SYSCTRL_REG,
@@ -400,20 +565,57 @@ static int aw8697_ram_init(struct aw8697_data *haptics)
 	if (err)
 		return err;
 
-	err = regmap_noinc_write(haptics->regmap, AW8697_RAMDATA_REG,
-				 &aw8697_sram_header, sizeof(aw8697_sram_header));
+	for (off = 0; off < len; off += AW8697_RAM_CHUNK) {
+		err = regmap_noinc_write(haptics->regmap, AW8697_RAMDATA_REG,
+					 img + off,
+					 min_t(size_t, AW8697_RAM_CHUNK, len - off));
+		if (err)
+			return err;
+	}
+
+	return regmap_clear_bits(haptics->regmap, AW8697_SYSCTRL_REG,
+				 AW8697_SYSCTRL_RAMINIT);
+}
+
+static int aw8697_ram_init(struct aw8697_data *haptics)
+{
+	const struct firmware *fw = NULL;
+	const u8 *ram = NULL;
+	size_t ram_len = 0, len;
+	u8 *img;
+	int err;
+
+	haptics->num_waves = 0;
+
+	err = firmware_request_nowarn(&fw, AW8697_FW_NAME, haptics->dev);
+	if (!err) {
+		err = aw8697_fw_parse(haptics, fw, &ram, &ram_len);
+		if (err) {
+			dev_warn(haptics->dev, "Invalid %s: %d\n", AW8697_FW_NAME, err);
+			haptics->num_waves = 0;
+		}
+	}
+
+	err = aw8697_ram_build(haptics, ram, ram_len, haptics->num_waves,
+			       &img, &len);
+	if (err == -EFBIG && haptics->num_waves) {
+		dev_warn(haptics->dev, "%s does not fit the RAM\n", AW8697_FW_NAME);
+		haptics->num_waves = 0;
+		err = aw8697_ram_build(haptics, NULL, 0, 0, &img, &len);
+	}
+	release_firmware(fw);
 	if (err)
 		return err;
 
-	err = regmap_noinc_write(haptics->regmap, AW8697_RAMDATA_REG,
-				 aw8697_waveform, ARRAY_SIZE(aw8697_waveform));
+	haptics->rumble_wave = haptics->num_waves + 1;
+	err = aw8697_ram_write(haptics, img, len);
+	kfree(img);
 	if (err)
 		return err;
 
-	err = regmap_clear_bits(haptics->regmap, AW8697_SYSCTRL_REG,
-				AW8697_SYSCTRL_RAMINIT);
-	if (err)
-		return err;
+	if (haptics->num_waves)
+		dev_info(haptics->dev, "Loaded %u waveforms from %s\n",
+			 haptics->num_waves, AW8697_FW_NAME);
 
 	return 0;
 }
@@ -683,6 +885,7 @@ static int aw8697_probe(struct i2c_client *client)
 		return dev_err_probe(dev, err, "Failed to request irq\n");
 
 	INIT_WORK(&haptics->play_work, aw8697_play_work);
+	INIT_DELAYED_WORK(&haptics->stop_work, aw8697_stop_work);
 
 	haptics->input_dev = devm_input_allocate_device(dev);
 	if (!haptics->input_dev)
@@ -692,10 +895,17 @@ static int aw8697_probe(struct i2c_client *client)
 	haptics->input_dev->close = aw8697_close;
 	input_set_drvdata(haptics->input_dev, haptics);
 	input_set_capability(haptics->input_dev, EV_FF, FF_RUMBLE);
+	if (haptics->num_waves) {
+		input_set_capability(haptics->input_dev, EV_FF, FF_PERIODIC);
+		input_set_capability(haptics->input_dev, EV_FF, FF_CUSTOM);
+	}
 
-	err = input_ff_create_memless(haptics->input_dev, NULL, aw8697_play_effect);
+	err = input_ff_create(haptics->input_dev, AW8697_FF_EFFECTS);
 	if (err)
 		return dev_err_probe(dev, err, "Failed to create FF device\n");
+
+	haptics->input_dev->ff->upload = aw8697_upload_effect;
+	haptics->input_dev->ff->playback = aw8697_playback;
 
 	err = input_register_device(haptics->input_dev);
 	if (err)
