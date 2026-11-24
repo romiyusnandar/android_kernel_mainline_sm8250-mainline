@@ -606,6 +606,62 @@ int iris_set_level(struct iris_inst *inst, enum platform_inst_fw_cap_type cap_id
 					     &hfi_value, sizeof(u32));
 }
 
+static const u32 iris_hfi_gen1_h264_profiles[] = {
+	[V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE] = HFI_H264_PROFILE_BASELINE,
+	[V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_BASELINE] = HFI_H264_PROFILE_CONSTRAINED_BASE,
+	[V4L2_MPEG_VIDEO_H264_PROFILE_MAIN] = HFI_H264_PROFILE_MAIN,
+	[V4L2_MPEG_VIDEO_H264_PROFILE_HIGH] = HFI_H264_PROFILE_HIGH,
+	[V4L2_MPEG_VIDEO_H264_PROFILE_STEREO_HIGH] = HFI_H264_PROFILE_STEREO_HIGH,
+	[V4L2_MPEG_VIDEO_H264_PROFILE_MULTIVIEW_HIGH] = HFI_H264_PROFILE_MULTIVIEW_HIGH,
+	[V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_HIGH] = HFI_H264_PROFILE_CONSTRAINED_HIGH,
+};
+
+static const u32 iris_hfi_gen1_h264_levels[] = {
+	[V4L2_MPEG_VIDEO_H264_LEVEL_1_0] = HFI_H264_LEVEL_1,
+	[V4L2_MPEG_VIDEO_H264_LEVEL_1B] = HFI_H264_LEVEL_1b,
+	[V4L2_MPEG_VIDEO_H264_LEVEL_1_1] = HFI_H264_LEVEL_11,
+	[V4L2_MPEG_VIDEO_H264_LEVEL_1_2] = HFI_H264_LEVEL_12,
+	[V4L2_MPEG_VIDEO_H264_LEVEL_1_3] = HFI_H264_LEVEL_13,
+	[V4L2_MPEG_VIDEO_H264_LEVEL_2_0] = HFI_H264_LEVEL_2,
+	[V4L2_MPEG_VIDEO_H264_LEVEL_2_1] = HFI_H264_LEVEL_21,
+	[V4L2_MPEG_VIDEO_H264_LEVEL_2_2] = HFI_H264_LEVEL_22,
+	[V4L2_MPEG_VIDEO_H264_LEVEL_3_0] = HFI_H264_LEVEL_3,
+	[V4L2_MPEG_VIDEO_H264_LEVEL_3_1] = HFI_H264_LEVEL_31,
+	[V4L2_MPEG_VIDEO_H264_LEVEL_3_2] = HFI_H264_LEVEL_32,
+	[V4L2_MPEG_VIDEO_H264_LEVEL_4_0] = HFI_H264_LEVEL_4,
+	[V4L2_MPEG_VIDEO_H264_LEVEL_4_1] = HFI_H264_LEVEL_41,
+	[V4L2_MPEG_VIDEO_H264_LEVEL_4_2] = HFI_H264_LEVEL_42,
+	[V4L2_MPEG_VIDEO_H264_LEVEL_5_0] = HFI_H264_LEVEL_5,
+	[V4L2_MPEG_VIDEO_H264_LEVEL_5_1] = HFI_H264_LEVEL_51,
+};
+
+static const u32 iris_hfi_gen1_hevc_profiles[] = {
+	[V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN] = HFI_HEVC_PROFILE_MAIN,
+	[V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_STILL_PICTURE] = HFI_HEVC_PROFILE_MAIN_STILL_PIC,
+	[V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10] = HFI_HEVC_PROFILE_MAIN10,
+};
+
+static const u32 iris_hfi_gen1_hevc_levels[] = {
+	[V4L2_MPEG_VIDEO_HEVC_LEVEL_1] = HFI_HEVC_LEVEL_1,
+	[V4L2_MPEG_VIDEO_HEVC_LEVEL_2] = HFI_HEVC_LEVEL_2,
+	[V4L2_MPEG_VIDEO_HEVC_LEVEL_2_1] = HFI_HEVC_LEVEL_21,
+	[V4L2_MPEG_VIDEO_HEVC_LEVEL_3] = HFI_HEVC_LEVEL_3,
+	[V4L2_MPEG_VIDEO_HEVC_LEVEL_3_1] = HFI_HEVC_LEVEL_31,
+	[V4L2_MPEG_VIDEO_HEVC_LEVEL_4] = HFI_HEVC_LEVEL_4,
+	[V4L2_MPEG_VIDEO_HEVC_LEVEL_4_1] = HFI_HEVC_LEVEL_41,
+	[V4L2_MPEG_VIDEO_HEVC_LEVEL_5] = HFI_HEVC_LEVEL_5,
+	[V4L2_MPEG_VIDEO_HEVC_LEVEL_5_1] = HFI_HEVC_LEVEL_51,
+	[V4L2_MPEG_VIDEO_HEVC_LEVEL_5_2] = HFI_HEVC_LEVEL_52,
+	[V4L2_MPEG_VIDEO_HEVC_LEVEL_6] = HFI_HEVC_LEVEL_6,
+	[V4L2_MPEG_VIDEO_HEVC_LEVEL_6_1] = HFI_HEVC_LEVEL_61,
+	[V4L2_MPEG_VIDEO_HEVC_LEVEL_6_2] = HFI_HEVC_LEVEL_62,
+};
+
+static u32 iris_hfi_gen1_lookup(const u32 *table, size_t size, u32 v4l2_id)
+{
+	return v4l2_id < size ? table[v4l2_id] : 0;
+}
+
 int iris_set_profile_level_gen1(struct iris_inst *inst, enum platform_inst_fw_cap_type cap_id)
 {
 	const struct iris_hfi_session_ops *hfi_ops = inst->hfi_session_ops;
@@ -613,12 +669,23 @@ int iris_set_profile_level_gen1(struct iris_inst *inst, enum platform_inst_fw_ca
 	struct hfi_profile_level pl;
 
 	if (inst->codec == V4L2_PIX_FMT_H264) {
-		pl.profile = inst->fw_caps[PROFILE_H264].value;
-		pl.level = inst->fw_caps[LEVEL_H264].value;
+		pl.profile = iris_hfi_gen1_lookup(iris_hfi_gen1_h264_profiles,
+						  ARRAY_SIZE(iris_hfi_gen1_h264_profiles),
+						  inst->fw_caps[PROFILE_H264].value);
+		pl.level = iris_hfi_gen1_lookup(iris_hfi_gen1_h264_levels,
+						ARRAY_SIZE(iris_hfi_gen1_h264_levels),
+						inst->fw_caps[LEVEL_H264].value);
 	} else {
-		pl.profile = inst->fw_caps[PROFILE_HEVC].value;
-		pl.level = inst->fw_caps[LEVEL_HEVC].value;
+		pl.profile = iris_hfi_gen1_lookup(iris_hfi_gen1_hevc_profiles,
+						  ARRAY_SIZE(iris_hfi_gen1_hevc_profiles),
+						  inst->fw_caps[PROFILE_HEVC].value);
+		pl.level = iris_hfi_gen1_lookup(iris_hfi_gen1_hevc_levels,
+						ARRAY_SIZE(iris_hfi_gen1_hevc_levels),
+						inst->fw_caps[LEVEL_HEVC].value);
 	}
+
+	if (!pl.profile || !pl.level)
+		return -EINVAL;
 
 	return hfi_ops->session_set_property(inst, hfi_id,
 					     HFI_HOST_FLAGS_NONE,
