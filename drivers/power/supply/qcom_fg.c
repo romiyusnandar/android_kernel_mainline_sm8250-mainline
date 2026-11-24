@@ -1043,6 +1043,8 @@ static const enum power_supply_property qcom_fg_gen4_props[] = {
 	POWER_SUPPLY_PROP_CHARGE_FULL,
 	POWER_SUPPLY_PROP_CHARGE_COUNTER,
 	POWER_SUPPLY_PROP_VOLTAGE_OCV,
+	POWER_SUPPLY_PROP_CYCLE_COUNT,
+	POWER_SUPPLY_PROP_HEALTH,
 };
 
 /* Pre-Gen3 fuel gauge. PMI8996 and older */
@@ -1176,6 +1178,10 @@ static int qcom_fg_get_property(struct power_supply *psy,
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_OCV:
 		ret = chip->ops->get_voltage_ocv(chip, &val->intval);
+		break;
+	case POWER_SUPPLY_PROP_CYCLE_COUNT:
+	case POWER_SUPPLY_PROP_HEALTH:
+		ret = power_supply_get_property_from_supplier(psy, psp, val);
 		break;
 	case POWER_SUPPLY_PROP_TEMP_MIN:
 	case POWER_SUPPLY_PROP_TEMP_MAX:
