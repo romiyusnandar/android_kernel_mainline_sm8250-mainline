@@ -92,6 +92,13 @@
 		memory-region = <&fpc_ta_mem>;
 	};
 
+	battery_id: battery-id {
+		compatible = "maxim,ds28e16";
+		onewire-gpios = <&tlmm 25 GPIO_ACTIVE_HIGH>;
+		pinctrl-0 = <&battery_id_default>;
+		pinctrl-names = "default";
+	};
+
 	gpio_keys: gpio-keys {
 		compatible = "gpio-keys";
 
@@ -1164,7 +1171,7 @@
 &pm8150b_fg {
 	status = "okay";
 	monitored-battery = <&battery>;
-	power-supplies = <&pm8150b_charger>;
+	power-supplies = <&pm8150b_charger>, <&battery_id>;
 };
 
 &pm8150b_charger {
@@ -1371,6 +1378,13 @@
 			output-low;
 			bias-pull-up;
 		};
+	};
+
+	battery_id_default: battery-id-default-state {
+		pins = "gpio25";
+		function = "gpio";
+		drive-strength = <4>;
+		bias-pull-up;
 	};
 
 	mdm2ap_default: mdm2ap-default-state {
