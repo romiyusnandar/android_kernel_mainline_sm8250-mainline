@@ -16,11 +16,13 @@
 #define DS28E16_CMD_START	0x66
 #define DS28E16_CMD_READ_MEM	0x44
 #define DS28E16_CMD_RELEASE	0xaa
+#define DS28E16_CMD_DECREMENT	0xc9
 #define DS28E16_RESULT_OK	0xaa
 #define DS28E16_DC_PAGE		2
 #define DS28E16_DC_INIT		0x1ffff
 #define DS28E16_PAGE_LEN	32
 #define DS28E16_READ_DELAY_MS	50
+#define DS28E16_DEC_DELAY_MS	50
 #define DS28E16_TRIES		10
 
 struct ds28e16 {
@@ -120,10 +122,10 @@ static u16 ds28e16_crc16(u16 crc, u8 data)
 	return crc;
 }
 
-static int ds28e16_read_page(struct ds28e16 *ds, u8 page, u8 *out)
+static int ds28e16_cmd(struct ds28e16 *ds, const u8 *cmd, int n,
+		       unsigned int delay_ms, u8 *rsp, int rsp_len)
 {
 	u8 buf[DS28E16_PAGE_LEN + 4];
-	u8 cmd[6] = { DS28E16_CMD_START, 2, DS28E16_CMD_READ_MEM, page & 3 };
 	u16 crc = 0;
 	int i, len, ret;
 
@@ -132,21 +134,23 @@ static int ds28e16_read_page(struct ds28e16 *ds, u8 page, u8 *out)
 		return ret;
 
 	ds28e16_write_byte(ds, DS28E16_CMD_SKIP_ROM);
-	for (i = 0; i < 4; i++)
+	ds28e16_write_byte(ds, DS28E16_CMD_START);
+	crc = ds28e16_crc16(crc, DS28E16_CMD_START);
+	for (i = 0; i < n; i++) {
 		ds28e16_write_byte(ds, cmd[i]);
-	cmd[4] = ds28e16_read_byte(ds);
-	cmd[5] = ds28e16_read_byte(ds);
-	for (i = 0; i < 6; i++)
 		crc = ds28e16_crc16(crc, cmd[i]);
+	}
+	crc = ds28e16_crc16(crc, ds28e16_read_byte(ds));
+	crc = ds28e16_crc16(crc, ds28e16_read_byte(ds));
 	if (crc != 0xb001)
 		return -EIO;
 
 	ds28e16_write_byte(ds, DS28E16_CMD_RELEASE);
-	msleep(DS28E16_READ_DELAY_MS);
+	msleep(delay_ms);
 
 	ds28e16_read_byte(ds);
 	len = ds28e16_read_byte(ds);
-	if (len != DS28E16_PAGE_LEN + 1)
+	if (len != rsp_len + 1)
 		return -EIO;
 
 	for (i = 0; i < len + 2; i++)
@@ -161,9 +165,25 @@ static int ds28e16_read_page(struct ds28e16 *ds, u8 page, u8 *out)
 	if (buf[0] != DS28E16_RESULT_OK)
 		return -EIO;
 
-	memcpy(out, buf + 1, DS28E16_PAGE_LEN);
+	if (rsp_len)
+		memcpy(rsp, buf + 1, rsp_len);
 
 	return 0;
+}
+
+static int ds28e16_read_page(struct ds28e16 *ds, u8 page, u8 *out)
+{
+	u8 cmd[3] = { 2, DS28E16_CMD_READ_MEM, page & 3 };
+
+	return ds28e16_cmd(ds, cmd, sizeof(cmd), DS28E16_READ_DELAY_MS, out,
+			   DS28E16_PAGE_LEN);
+}
+
+static int ds28e16_decrement(struct ds28e16 *ds)
+{
+	u8 cmd[2] = { 1, DS28E16_CMD_DECREMENT };
+
+	return ds28e16_cmd(ds, cmd, sizeof(cmd), DS28E16_DEC_DELAY_MS, NULL, 0);
 }
 
 static int ds28e16_read_cycle_count(struct ds28e16 *ds)
@@ -210,6 +230,46 @@ static int ds28e16_get_property(struct power_supply *psy,
 	}
 }
 
+static int ds28e16_set_property(struct power_supply *psy,
+				enum power_supply_property psp,
+				const union power_supply_propval *val)
+{
+	struct ds28e16 *ds = power_supply_get_drvdata(psy);
+	int cur, now, ret;
+
+	if (psp != POWER_SUPPLY_PROP_CYCLE_COUNT)
+		return -EINVAL;
+
+	guard(mutex)(&ds->lock);
+	cur = ds28e16_read_cycle_count(ds);
+	if (cur < 0) {
+		gpiod_direction_input(ds->gpio);
+		return cur;
+	}
+	if (val->intval != cur + 1) {
+		gpiod_direction_input(ds->gpio);
+		return -EINVAL;
+	}
+
+	ret = ds28e16_decrement(ds);
+	now = ds28e16_read_cycle_count(ds);
+	gpiod_direction_input(ds->gpio);
+	ds->valid = now >= 0;
+	if (ds->valid)
+		ds->cycle_count = now;
+	dev_info(ds->dev, "cycle count %d -> %d, decrement %d\n", cur, now, ret);
+	if (now < 0)
+		return now;
+
+	return now == cur + 1 ? 0 : -EIO;
+}
+
+static int ds28e16_property_is_writeable(struct power_supply *psy,
+					 enum power_supply_property psp)
+{
+	return psp == POWER_SUPPLY_PROP_CYCLE_COUNT;
+}
+
 static const enum power_supply_property ds28e16_props[] = {
 	POWER_SUPPLY_PROP_CYCLE_COUNT,
 	POWER_SUPPLY_PROP_PRESENT,
@@ -221,6 +281,8 @@ static const struct power_supply_desc ds28e16_psy_desc = {
 	.properties = ds28e16_props,
 	.num_properties = ARRAY_SIZE(ds28e16_props),
 	.get_property = ds28e16_get_property,
+	.set_property = ds28e16_set_property,
+	.property_is_writeable = ds28e16_property_is_writeable,
 };
 
 static int ds28e16_probe(struct platform_device *pdev)
