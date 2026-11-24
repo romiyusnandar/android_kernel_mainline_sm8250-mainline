@@ -26,7 +26,6 @@
 
 #define FPC_TEE_MSG_SIZE	0x40
 #define FPC_TEE_MAX_BULK	SZ_256K
-#define FPC_TEE_LOAD_TRIES	10
 
 struct fpc_tee {
 	struct device *dev;
@@ -43,7 +42,6 @@ struct fpc_tee {
 	bool powered;
 	bool loaded;
 	bool lib_loaded;
-	bool own_mem;
 	u64 bridge;
 	u32 app_id;
 };
@@ -155,76 +153,33 @@ static int fpc_tee_start(struct fpc_tee *fpc, phys_addr_t pa, size_t mdt_len,
 	return qcom_scm_qseecom_services_image_load(pa, mdt_len, img_len);
 }
 
-static int fpc_tee_load_own_mem(struct fpc_tee *fpc, void *image,
-				size_t mdt_len, size_t img_len, size_t map_len,
-				bool app)
-{
-	size_t size = PAGE_ALIGN(map_len);
-	dma_addr_t pa;
-	void *buf;
-	int ret;
-
-	buf = dma_alloc_coherent(fpc->dev, size, &pa, GFP_KERNEL);
-	if (!buf)
-		return -ENOMEM;
-
-	memset(buf, 0, size);
-	memcpy(buf, image, img_len);
-
-	ret = fpc_tee_start(fpc, pa, mdt_len, img_len, app);
-
-	dma_free_coherent(fpc->dev, size, buf, pa);
-	return ret;
-}
-
-static int fpc_tee_load_pool(struct fpc_tee *fpc, void *image, size_t mdt_len,
-			     size_t img_len, size_t map_len, bool app)
-{
-	void *tries[FPC_TEE_LOAD_TRIES] = {};
-	phys_addr_t pa;
-	int ret = -EINVAL;
-	int i;
-
-	for (i = 0; i < FPC_TEE_LOAD_TRIES; i++) {
-		tries[i] = qcom_tzmem_alloc(fpc->pool, PAGE_ALIGN(map_len), GFP_KERNEL);
-		if (!tries[i]) {
-			ret = -ENOMEM;
-			break;
-		}
-		memcpy(tries[i], image, img_len);
-		pa = qcom_tzmem_to_phys(tries[i]);
-		ret = fpc_tee_start(fpc, pa, mdt_len, img_len, app);
-		if (ret)
-			dev_info(fpc->dev, "start at %pa: %d\n", &pa, ret);
-		if (ret != -EINVAL)
-			break;
-	}
-
-	for (i = 0; i < FPC_TEE_LOAD_TRIES; i++)
-		if (tries[i])
-			qcom_tzmem_free(tries[i]);
-
-	return ret;
-}
-
 static int fpc_tee_load(struct fpc_tee *fpc, const char *name, bool app)
 {
-	size_t mdt_len, img_len, map_len;
-	void *image;
+	size_t mdt_len, img_len, map_len, size;
+	dma_addr_t pa;
+	void *image, *buf;
 	int ret;
 
 	image = fpc_tee_read_image(fpc, name, &mdt_len, &img_len, &map_len);
 	if (IS_ERR(image))
 		return PTR_ERR(image);
 
-	if (fpc->own_mem)
-		ret = fpc_tee_load_own_mem(fpc, image, mdt_len, img_len, map_len, app);
-	else
-		ret = fpc_tee_load_pool(fpc, image, mdt_len, img_len, map_len, app);
+	size = PAGE_ALIGN(map_len);
+	buf = dma_alloc_coherent(fpc->dev, size, &pa, GFP_KERNEL);
+	if (!buf) {
+		vfree(image);
+		return -ENOMEM;
+	}
 
+	memcpy(buf, image, img_len);
 	vfree(image);
 
-	dev_info(fpc->dev, "%s %s: %d\n", app ? "app" : "lib", name, ret);
+	ret = fpc_tee_start(fpc, pa, mdt_len, img_len, app);
+	dma_free_coherent(fpc->dev, size, buf, pa);
+
+	if (ret)
+		dev_err(fpc->dev, "failed to start %s: %d\n", name, ret);
+
 	return ret;
 }
 
@@ -457,10 +412,12 @@ static int fpc_tee_probe(struct platform_device *pdev)
 	mutex_init(&fpc->lock);
 	init_waitqueue_head(&fpc->irq_wait);
 
-	ret = of_property_read_string(dev->of_node, "firmware-name", &fpc->ta_name);
+	ret = of_property_read_string_index(dev->of_node, "firmware-name", 0,
+					    &fpc->ta_name);
 	if (ret)
 		return dev_err_probe(dev, ret, "no firmware-name\n");
-	of_property_read_string(dev->of_node, "qcom,lib-firmware-name", &fpc->lib_name);
+	of_property_read_string_index(dev->of_node, "firmware-name", 1,
+				      &fpc->lib_name);
 
 	fpc->vdd = devm_regulator_get(dev, "vdd");
 	if (IS_ERR(fpc->vdd))
@@ -475,27 +432,29 @@ static int fpc_tee_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(fpc->irq_gpio), "bad irq gpio\n");
 
 	np = of_parse_phandle(dev->of_node, "memory-region", 0);
-	if (np) {
-		rmem = of_reserved_mem_lookup(np);
-		of_node_put(np);
-		if (!rmem)
-			return dev_err_probe(dev, -EINVAL, "bad memory region\n");
-		ret = of_reserved_mem_device_init(dev);
-		if (ret)
-			return dev_err_probe(dev, ret, "no memory region\n");
-		ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
-		if (!ret)
-			ret = qcom_tzmem_shm_bridge_create(rmem->base, rmem->size,
-							   &fpc->bridge);
-		if (ret) {
-			of_reserved_mem_device_release(dev);
-			return dev_err_probe(dev, ret, "no shm bridge\n");
-		}
-		ret = devm_add_action_or_reset(dev, fpc_tee_release_mem, fpc);
-		if (ret)
-			return ret;
-		fpc->own_mem = true;
+	if (!np)
+		return dev_err_probe(dev, -EINVAL, "no memory region\n");
+	rmem = of_reserved_mem_lookup(np);
+	of_node_put(np);
+	if (!rmem)
+		return dev_err_probe(dev, -EINVAL, "bad memory region\n");
+
+	ret = of_reserved_mem_device_init(dev);
+	if (ret)
+		return dev_err_probe(dev, ret, "no memory region\n");
+
+	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+	if (!ret)
+		ret = qcom_tzmem_shm_bridge_create(rmem->base, rmem->size,
+						   &fpc->bridge);
+	if (ret) {
+		of_reserved_mem_device_release(dev);
+		return dev_err_probe(dev, ret, "no shm bridge\n");
 	}
+
+	ret = devm_add_action_or_reset(dev, fpc_tee_release_mem, fpc);
+	if (ret)
+		return ret;
 
 	fpc->pool = devm_qcom_tzmem_pool_new(dev, &pool_config);
 	if (IS_ERR(fpc->pool))

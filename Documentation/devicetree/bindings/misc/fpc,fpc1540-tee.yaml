@@ -19,12 +19,12 @@ properties:
     const: fpc,fpc1540-tee
 
   firmware-name:
-    maxItems: 1
-    description: Path of the trusted application, without the .mdt suffix.
-
-  qcom,lib-firmware-name:
-    $ref: /schemas/types.yaml#/definitions/string
-    description: Path of the QSEE common library image, without the .mdt suffix.
+    minItems: 1
+    items:
+      - description: Path of the trusted application, without the .mdt suffix.
+      - description:
+          Path of the QSEE common library the trusted application needs,
+          without the .mdt suffix.
 
   vdd-supply: true
 
@@ -34,9 +34,18 @@ properties:
   interrupts:
     maxItems: 1
 
+  irq-gpios:
+    maxItems: 1
+    description:
+      The interrupt line read as a GPIO, so that edges where the line is
+      already low again are not reported as a finger.
+
   memory-region:
     maxItems: 1
-    description: Region used to pass the trusted application image to QSEE.
+    description:
+      Region used to pass the trusted application image to QSEE. The whole
+      region is shared with QSEE because QSEE reads past the end of the image
+      while it starts the application.
 
 required:
   - compatible
@@ -44,6 +53,7 @@ required:
   - vdd-supply
   - reset-gpios
   - interrupts
+  - memory-region
 
 additionalProperties: false
 
@@ -54,8 +64,11 @@ examples:
 
     fingerprint {
         compatible = "fpc,fpc1540-tee";
-        firmware-name = "qcom/sm8250/xiaomi/alioth/fpcali";
+        firmware-name = "qcom/sm8250/xiaomi/alioth/fpcali",
+                        "qcom/sm8250/xiaomi/alioth/cmnlib64";
         vdd-supply = <&vreg_l13a_3p3>;
         reset-gpios = <&tlmm 24 GPIO_ACTIVE_LOW>;
         interrupts-extended = <&tlmm 23 IRQ_TYPE_EDGE_RISING>;
+        irq-gpios = <&tlmm 23 GPIO_ACTIVE_HIGH>;
+        memory-region = <&fpc_ta_mem>;
     };

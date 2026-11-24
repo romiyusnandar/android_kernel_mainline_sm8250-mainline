@@ -83,8 +83,8 @@
 
 	fingerprint {
 		compatible = "fpc,fpc1540-tee";
-		firmware-name = "qcom/sm8250/xiaomi/alioth/fpcali";
-		qcom,lib-firmware-name = "qcom/sm8250/xiaomi/alioth/cmnlib64";
+		firmware-name = "qcom/sm8250/xiaomi/alioth/fpcali",
+				"qcom/sm8250/xiaomi/alioth/cmnlib64";
 		vdd-supply = <&vreg_l13a_3p3>;
 		reset-gpios = <&tlmm 24 GPIO_ACTIVE_LOW>;
 		interrupts-extended = <&tlmm 23 IRQ_TYPE_EDGE_RISING>;
