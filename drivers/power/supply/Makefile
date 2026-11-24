@@ -136,4 +136,5 @@ obj-$(CONFIG_CHARGER_QCOM_SMB5)	+= qcom_pm8150b_charger.o
 obj-$(CONFIG_FUEL_GAUGE_MM8013)	+= mm8013.o
 obj-$(CONFIG_MACSMC_POWER)	+= macsmc-power.o
 obj-$(CONFIG_CHARGER_MAX77759)	+= max77759_charger.o
+obj-$(CONFIG_BATTERY_DS28E16)	+= ds28e16_battery.o
 obj-$(CONFIG_BATTERY_QCOM_FG)	+= qcom_fg.o
