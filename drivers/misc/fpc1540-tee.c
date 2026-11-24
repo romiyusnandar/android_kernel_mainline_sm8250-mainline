@@ -33,6 +33,7 @@ struct fpc_tee {
 	struct miscdevice misc;
 	struct regulator *vdd;
 	struct gpio_desc *reset;
+	struct gpio_desc *irq_gpio;
 	struct qcom_tzmem_pool *pool;
 	const char *ta_name;
 	const char *lib_name;
@@ -50,6 +51,9 @@ struct fpc_tee {
 static irqreturn_t fpc_tee_irq(int irq, void *data)
 {
 	struct fpc_tee *fpc = data;
+
+	if (fpc->irq_gpio && !gpiod_get_value_cansleep(fpc->irq_gpio))
+		return IRQ_HANDLED;
 
 	atomic_inc(&fpc->irq_events);
 	wake_up_interruptible(&fpc->irq_wait);
@@ -370,7 +374,8 @@ static long fpc_tee_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 		ret = fpc_tee_cmd(fpc, (struct fpc_tee_cmd __user *)arg);
 		break;
 	case FPC_TEE_IOC_IRQ_CLEAR:
-		atomic_set(&fpc->irq_events, 0);
+		atomic_set(&fpc->irq_events, fpc->irq_gpio &&
+			   gpiod_get_value_cansleep(fpc->irq_gpio) ? 1 : 0);
 		ret = 0;
 		break;
 	default:
@@ -464,6 +469,10 @@ static int fpc_tee_probe(struct platform_device *pdev)
 	fpc->reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
 	if (IS_ERR(fpc->reset))
 		return dev_err_probe(dev, PTR_ERR(fpc->reset), "no reset gpio\n");
+
+	fpc->irq_gpio = devm_gpiod_get_optional(dev, "irq", GPIOD_IN);
+	if (IS_ERR(fpc->irq_gpio))
+		return dev_err_probe(dev, PTR_ERR(fpc->irq_gpio), "bad irq gpio\n");
 
 	np = of_parse_phandle(dev->of_node, "memory-region", 0);
 	if (np) {
