@@ -1175,48 +1175,10 @@
 	};
 };
 
-&pm8150b_fg {
-	status = "okay";
-	monitored-battery = <&battery>;
-	power-supplies = <&pm8150b_charger>;
-};
-
-&pm8150b_charger {
-	/*
-	 * Enabled, reversing spec §280.
-	 *
-	 * That ruling disabled this node because the community PM8150B
-	 * driver was said to set the float voltage to about 4.87V,
-	 * against a safe 4.435V. Reading the driver that actually gets
-	 * compiled here (drivers/power/supply/qcom_pm8150b_charger.c)
-	 * does not support that:
-	 *
-	 *   rc = clamp(chip->batt_info->voltage_max_design_uv,
-	 *              3600000, 4450000);
-	 *   rc = (rc - 3600000) / 10000;
-	 *   regmap_update_bits(..., FLOAT_VOLTAGE_CFG,
-	 *                      FLOAT_VOLTAGE_SETTING_MASK, rc);
-	 *
-	 * The register is 10mV per step from 3.6V -- the same
-	 * parameters Qualcomm's own smb5 uses (.min_u = 3600000,
-	 * .max_u = 4790000, .step_u = 10000) -- and the driver clamps
-	 * its request at 4.45V, which is what the stock Android's fuel
-	 * gauge reports for this battery. 4.79V is the register's
-	 * ceiling, not something this driver ever asks for.
-	 *
-	 * The input side is conservative too: the driver enables AICL
-	 * with periodic rerun, ADC detection and
-	 * SUSPEND_ON_COLLAPSE_USBIN, so it backs off when the supply
-	 * cannot hold the current.
-	 *
-	 * What this does NOT bring is fast charging. The stock 33W goes
-	 * through the BQ25970 charge pump (i2c@884000, bq2597x-charger
-	 * on Android), which has no driver here; this is the PMIC's own
-	 * path only.
-	 */
-	status = "okay";
-	monitored-battery = <&battery>;
-};
+/*
+ * TODO(maintainer): Re-enable &pm8150b_fg and &pm8150b_charger once the
+ * PM8150B fuel-gauge/charger driver and dtsi nodes are ported to v7.2.8.
+ */
 
 &pm8150l_flash {
 	status = "okay";
