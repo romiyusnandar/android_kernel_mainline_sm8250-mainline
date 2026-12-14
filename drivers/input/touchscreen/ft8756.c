@@ -27,6 +27,11 @@
 /* Misc */
 #define FT8756_NUM_SUPPLIES 3
 #define FT8756_MAX_RETRIES	3
+/* 20 x 20ms. The vendor driver's fts_wait_tp_to_valid() uses the same. */
+#define FT8756_ID_RETRIES	20
+/* What this controller answers while it has nothing valid to say. */
+#define FT8756_NO_DATA_1	0xEF
+#define FT8756_NO_DATA_2	0xFF
 
 #define DATA_CRC_EN 0x20
 #define WRITE_CMD   0x00
@@ -289,6 +294,34 @@ static void ft8756_reset(struct ft8756_ts *ts)
 	msleep(200);
 }
 
+/*
+ * Wait for the controller to answer out of its application firmware.
+ * 0xEF and 0xFF are what it returns while it has nothing valid to say --
+ * ft8756_report() reads both that way in the point data as well. The
+ * application takes a few hundred milliseconds to come up after reset,
+ * so a single read 200ms in can land before it; the vendor driver polls
+ * register 0xA3 for the same reason (fts_wait_tp_to_valid).
+ */
+static int ft8756_wait_tp_valid(struct ft8756_ts *ts, u8 *val)
+{
+	u8 v = FT8756_NO_DATA_1;
+	int i, ret;
+
+	for (i = 0; i < FT8756_ID_RETRIES; i++) {
+		ret = regmap_raw_read(ts->regmap, 0xA3, &v, 1);
+		if (!ret && v != FT8756_NO_DATA_1 && v != FT8756_NO_DATA_2) {
+			*val = v;
+			return 0;
+		}
+		msleep(20);
+	}
+
+	dev_warn(ts->dev, "no valid answer from 0xA3 in %d tries, last 0x%02x\n",
+		 FT8756_ID_RETRIES, v);
+	*val = v;
+	return -ETIMEDOUT;
+}
+
 static int ft8756_check_chip_id(struct ft8756_ts *ts)
 {
 	u16 chip_id = 0;
@@ -297,7 +330,10 @@ static int ft8756_check_chip_id(struct ft8756_ts *ts)
 
 	ft8756_reset(ts);
 
-	ret = regmap_raw_read(ts->regmap, 0xA3, &buf[0], 1);
+	ret = ft8756_wait_tp_valid(ts, &buf[0]);
+	if (ret)
+		goto fallback;
+
 	ret = regmap_raw_read(ts->regmap, 0x9F, &buf[1], 1);
 	chip_id = (buf[0] << 8) | buf[1];
 	if (chip_id != 0x5652 || ret) {
@@ -593,9 +629,26 @@ static int ft8756_spi_probe(struct spi_device *spi)
 skip_regulators:
 	ret = ft8756_check_chip_id(ts);
 	if (ret) {
+		u8 val;
+
 		if (!ft8756_ignore_id)
 			return ret;
 		dev_warn(dev, "unknown chip id, continuing (ft8756.ignore_id=1)\n");
+
+		/*
+		 * The id check's fallback path sends 0x55 0xAA, which puts
+		 * the controller into its ROM bootloader, and nothing took
+		 * it out again: every register then reads 0xEF and the INT
+		 * line never moves, which is exactly what this phone shows.
+		 * Reset once more so the chip runs its application before
+		 * we start asking it for touches, and log what it answers
+		 * -- that one line says whether the application comes up
+		 * at all.
+		 */
+		ft8756_reset(ts);
+		if (!ft8756_wait_tp_valid(ts, &val))
+			dev_info(dev, "0xA3 reads 0x%02x after a second reset\n",
+				 val);
 	}
 
 	ret = ft8756_input_dev_config(ts);
