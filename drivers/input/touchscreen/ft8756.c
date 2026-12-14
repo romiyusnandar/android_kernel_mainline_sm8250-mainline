@@ -86,6 +86,19 @@ static bool ft8756_ignore_id;
 module_param_named(ignore_id, ft8756_ignore_id, bool, 0644);
 MODULE_PARM_DESC(ignore_id, "probe even when the chip id is unknown");
 
+/*
+ * ft8756.poll=<ms>: read the point data register on a timer instead of
+ * waiting for the interrupt. The controller in this Redmi K40 never
+ * moves its INT line -- /proc/interrupts stays at 0 across a swipe,
+ * with gpio39 read as input, pulled up and high -- so the interrupt
+ * path cannot say whether the chip reports touches at all. Polling
+ * asks the register directly. 0 (the default) keeps the driver
+ * interrupt-driven.
+ */
+static unsigned int ft8756_poll_ms;
+module_param_named(poll, ft8756_poll_ms, uint, 0644);
+MODULE_PARM_DESC(poll, "poll the point data register every N ms (0 = off)");
+
 struct ft8756_abs_object {
 	u16 x;
 	u16 y;
@@ -107,6 +120,9 @@ struct ft8756_ts {
 	struct ft8756_abs_object abs_obj;
 
 	struct drm_panel_follower panel_follower;
+
+	struct delayed_work poll_work;
+	u8 dbg_last[16];
 };
 
 /*
@@ -384,6 +400,17 @@ static void ft8756_report(struct ft8756_ts *ts)
 		goto exit;
 	}
 
+	/*
+	 * Only on change: a poll interval of a few tens of milliseconds
+	 * would otherwise fill the log with the idle frame.
+	 */
+	if (ft8756_debug_frames &&
+	    memcmp(point, ts->dbg_last, sizeof(ts->dbg_last))) {
+		memcpy(ts->dbg_last, point, sizeof(ts->dbg_last));
+		print_hex_dump(KERN_ERR, "ft8756 pt ", DUMP_PREFIX_OFFSET,
+			       16, 1, point, sizeof(ts->dbg_last), false);
+	}
+
 	for(i = 0; i < 6; i++) {
 		if((point[i] != 0xEF && point[i] != 0xFF))
 			break;
@@ -434,6 +461,18 @@ static void ft8756_report(struct ft8756_ts *ts)
 
 exit:
 	return;
+}
+
+static void ft8756_poll_work(struct work_struct *work)
+{
+	struct ft8756_ts *ts = container_of(work, struct ft8756_ts,
+					    poll_work.work);
+
+	ft8756_report(ts);
+
+	if (ft8756_poll_ms)
+		schedule_delayed_work(&ts->poll_work,
+				      msecs_to_jiffies(ft8756_poll_ms));
 }
 
 static irqreturn_t ft8756_irq_handler(int irq, void *dev_id)
@@ -571,6 +610,18 @@ skip_regulators:
 	if (ret) {
 		dev_err(dev, "request irq failed: %d\n", ret);
 		return ret;
+	}
+
+	if (ft8756_poll_ms) {
+		ret = devm_delayed_work_autocancel(dev, &ts->poll_work,
+						   ft8756_poll_work);
+		if (ret)
+			return ret;
+
+		schedule_delayed_work(&ts->poll_work,
+				      msecs_to_jiffies(ft8756_poll_ms));
+		dev_info(dev, "polling point data every %u ms\n",
+			 ft8756_poll_ms);
 	}
 
 	/* If the device follows a DRM panel, configure panel follower */
