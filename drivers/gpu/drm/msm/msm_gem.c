@@ -903,15 +903,20 @@ int msm_gem_cpu_prep(struct drm_gem_object *obj, uint32_t op, ktime_t *timeout)
 	bool write = !!(op & MSM_PREP_WRITE);
 	unsigned long remain =
 		op & MSM_PREP_NOSYNC ? 0 : timeout_to_jiffies(timeout);
+	/*
+	 * Contexts using VM_BIND attach their fences to shared objects as
+	 * bookkeeping fences only, which no READ/WRITE wait sees. A producer
+	 * outside the GPU (a video decoder writing into a frame the GPU still
+	 * samples) needs to wait for those too.
+	 */
+	enum dma_resv_usage usage = op & MSM_PREP_BOOKKEEP ?
+		DMA_RESV_USAGE_BOOKKEEP : dma_resv_usage_rw(write);
 	long ret;
 
-	if (op & MSM_PREP_BOOST) {
-		dma_resv_set_deadline(obj->resv, dma_resv_usage_rw(write),
-				      ktime_get());
-	}
+	if (op & MSM_PREP_BOOST)
+		dma_resv_set_deadline(obj->resv, usage, ktime_get());
 
-	ret = dma_resv_wait_timeout(obj->resv, dma_resv_usage_rw(write),
-				    true,  remain);
+	ret = dma_resv_wait_timeout(obj->resv, usage, true, remain);
 	if (ret == 0)
 		return remain == 0 ? -EBUSY : -ETIMEDOUT;
 	else if (ret < 0)
