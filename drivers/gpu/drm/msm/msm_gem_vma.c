@@ -916,8 +916,16 @@ msm_gem_vm_close(struct drm_gpuvm *gpuvm)
 	if (vm->managed)
 		return;
 
-	if (vm->last_fence)
-		dma_fence_wait(vm->last_fence, false);
+	/*
+	 * Don't wait forever: on the AYN Thor an exiting gamescope sat here in
+	 * D state on a fence that never signalled, couldn't be killed, and
+	 * blocked the next Game Mode start and reboot. Give the GPU 3 s, then
+	 * tear down anyway (the scheduler is stopped right below).
+	 */
+	if (vm->last_fence &&
+	    dma_fence_wait_timeout(vm->last_fence, false, msecs_to_jiffies(3000)) <= 0)
+		pr_warn("msm: VM close: last fence %llu:%llu not signalled after 3 s\n",
+			vm->last_fence->context, vm->last_fence->seqno);
 
 	/* Kill the scheduler now, so we aren't racing with it for cleanup: */
 	drm_sched_stop(&vm->sched, NULL);
