@@ -531,8 +531,8 @@ msm_context_is_vmbind(struct msm_context *ctx)
  * is mapped to ring nr and scheduler priority as such:
  *
  *   ring_nr    = userspace_prio / NR_SCHED_PRIORITIES
- *   sched_prio = NR_SCHED_PRIORITIES -
- *                (userspace_prio % NR_SCHED_PRIORITIES) - 1
+ *   sched_prio = DRM_SCHED_PRIORITY_HIGH +
+ *                (userspace_prio % NR_SCHED_PRIORITIES)
  *
  * This allows generations without preemption (nr_rings==1) to have some
  * amount of prioritization, and provides more priority levels for gens
@@ -547,10 +547,16 @@ static inline int msm_gpu_convert_priority(struct msm_gpu *gpu, int prio,
 
 	rn = div_u64_rem(prio, NR_SCHED_PRIORITIES, &sp);
 
-	/* invert sched priority to map to higher-numeric-is-higher-
-	 * priority convention
+	/*
+	 * Lower userspace values are higher priority, and so are lower
+	 * drm_sched_priority values: map 0..2 onto HIGH..LOW in order. The old
+	 * inversion (from before drm_sched flipped its enum) put each ring's
+	 * lowest userspace priority at KERNEL, so a game's Turnip queue
+	 * outranked Steam's GL clients (Xwayland, the Steam UI, mangoapp) and
+	 * starved them while the game kept the GPU busy. KERNEL stays with the
+	 * VM_BIND queues.
 	 */
-	sp = NR_SCHED_PRIORITIES - sp - 1;
+	sp += DRM_SCHED_PRIORITY_HIGH;
 
 	if (rn >= gpu->nr_rings)
 		return -EINVAL;
