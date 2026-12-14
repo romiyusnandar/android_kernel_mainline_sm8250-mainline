@@ -200,11 +200,13 @@ struct drm_msm_gem_info {
 #define MSM_PREP_WRITE       0x02
 #define MSM_PREP_NOSYNC      0x04
 #define MSM_PREP_BOOST       0x08
+#define MSM_PREP_BOOKKEEP    0x10 /* also wait for bookkeeping fences (VM_BIND users) */
 
 #define MSM_PREP_FLAGS       (MSM_PREP_READ | \
 			      MSM_PREP_WRITE | \
 			      MSM_PREP_NOSYNC | \
 			      MSM_PREP_BOOST | \
+			      MSM_PREP_BOOKKEEP | \
 			      0)
 
 struct drm_msm_gem_cpu_prep {
