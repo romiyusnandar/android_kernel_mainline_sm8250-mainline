@@ -987,6 +987,17 @@ config TOUCHSCREEN_MXS_LRADC
 	  To compile this driver as a module, choose M here: the module will be
 	  called mxs-lradc-ts.
 
+config TOUCHSCREEN_FT8756
+	tristate "FocalTech FT8756 SPI touchscreen"
+	depends on SPI_MASTER
+	select REGMAP
+	help
+	  The FocalTech FT8756 touchscreen controller over SPI, as found in
+	  the Xiaomi Redmi K40 / POCO F3 (alioth).
+
+	  To compile this driver as a module, choose M here: the module will
+	  be called ft8756.
+
 config TOUCHSCREEN_MX25
 	tristate "Freescale i.MX25 touchscreen input driver"
 	depends on MFD_MX25_TSADC
