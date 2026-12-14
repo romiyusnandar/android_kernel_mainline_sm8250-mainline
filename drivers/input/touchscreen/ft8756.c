@@ -67,6 +67,11 @@
 
 static struct drm_panel_follower_funcs ft8756_panel_follower_funcs;
 
+/* ft8756.debug=1: dump the raw frames. Off by default. */
+static bool ft8756_debug_frames;
+module_param_named(debug, ft8756_debug_frames, bool, 0644);
+MODULE_PARM_DESC(debug, "dump raw SPI frames");
+
 struct ft8756_abs_object {
 	u16 x;
 	u16 y;
@@ -155,7 +160,13 @@ static int ft8756_spi_read(void *dev, const void *reg_buf, size_t reg_size, void
 	struct spi_device *spi = to_spi_device((struct device *)dev);
 	int ret, i, j;
 	u32 txlen = 0;
-	u8 *txBuf = devm_kzalloc(dev, 4, GFP_KERNEL);
+	/*
+	 * As large as the transfer: .len below is txlen, which reaches
+	 * val_size + 9 once the three dummy bytes and the CRC are counted.
+	 * A four-byte buffer made the controller clock out whatever sat
+	 * next to it in the heap for the rest of the frame.
+	 */
+	u8 *txBuf = devm_kzalloc(dev, val_size + 9, GFP_KERNEL);
 	if (!txBuf)
 		return -ENOMEM;
 	u8 *rxBuf = devm_kzalloc(dev, val_size + 9, GFP_KERNEL);
@@ -189,6 +200,12 @@ static int ft8756_spi_read(void *dev, const void *reg_buf, size_t reg_size, void
 			dev_err(dev, "transfer error: %d", ret);
 			usleep_range(CS_HIGH_DELAY, CS_HIGH_DELAY + 100);
 			continue;
+		}
+		if (ft8756_debug_frames) {
+			dev_err(dev, "read reg 0x%02x val_size %zu txlen %u dp %u",
+				((const u8 *)reg_buf)[0], val_size, txlen, dp);
+			print_hex_dump(KERN_ERR, "ft8756 rx ", DUMP_PREFIX_OFFSET,
+				       16, 1, rxBuf, txlen, false);
 		}
 		if ((rxBuf[3] & 0xA0) == 0) {
 			memcpy(val_buf, &rxBuf[dp], val_size);
