@@ -166,6 +166,16 @@ struct msm_gpu_devfreq {
 
 	/** @suspended: tracks if we're suspended */
 	bool suspended;
+
+	/**
+	 * @load_busy_cycles:
+	 * Busy counter value at the last msm_devfreq_get_load() call.  The
+	 * governor's own sampling consumes @busy_cycles, so a reader that
+	 * wants a utilization figure has to keep its own mark.
+	 */
+	u64 load_busy_cycles;
+	/** @load_time: Time of the last msm_devfreq_get_load() call. */
+	ktime_t load_time;
 };
 
 struct msm_gpu {
@@ -745,6 +755,7 @@ void msm_devfreq_suspend(struct msm_gpu *gpu);
 void msm_devfreq_boost(struct msm_gpu *gpu, unsigned factor);
 void msm_devfreq_active(struct msm_gpu *gpu);
 void msm_devfreq_idle(struct msm_gpu *gpu);
+int msm_devfreq_get_load(struct msm_gpu *gpu);
 
 int msm_gpu_hw_init(struct msm_gpu *gpu);
 
