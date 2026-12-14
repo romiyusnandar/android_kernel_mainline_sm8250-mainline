@@ -71,6 +71,41 @@ static int sm8250_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 	return 0;
 }
 
+/*
+ * Hand the codecs on an MI2S link the bit clock we are about to put on the
+ * wire. A codec whose PLL has to lock to SCLK cannot derive the frame clock
+ * from the sample rate, so without this it does not know what it is being
+ * fed; the CS35L41, for one, then never reaches PUP_DONE and its power-up
+ * times out with -ETIMEDOUT while the stream runs on, silently.
+ */
+static void sm8250_codec_set_bclk(struct snd_soc_pcm_runtime *rtd,
+				  unsigned int bclk)
+{
+	struct snd_soc_dai *codec_dai;
+	int i, ret;
+
+	for_each_rtd_codec_dais(rtd, i, codec_dai) {
+		/*
+		 * clk_id 0 is "the bit clock" for every codec that takes one
+		 * here (CS35L41_CLKID_SCLK is 0); -ENOTSUPP just means this
+		 * codec does not need telling, which is not an error.
+		 */
+		ret = snd_soc_component_set_sysclk(codec_dai->component, 0, 0,
+						   bclk, SND_SOC_CLOCK_IN);
+		if (ret < 0 && ret != -ENOTSUPP)
+			dev_warn(codec_dai->dev,
+				 "cannot set component sysclk to %u: %d\n",
+				 bclk, ret);
+
+		ret = snd_soc_dai_set_sysclk(codec_dai, 0, bclk,
+					     SND_SOC_CLOCK_IN);
+		if (ret < 0 && ret != -ENOTSUPP)
+			dev_warn(codec_dai->dev,
+				 "cannot set DAI sysclk to %u: %d\n",
+				 bclk, ret);
+	}
+}
+
 static int sm8250_snd_startup(struct snd_pcm_substream *substream)
 {
 	unsigned int fmt = SND_SOC_DAIFMT_BP_FP;
@@ -87,6 +122,7 @@ static int sm8250_snd_startup(struct snd_pcm_substream *substream)
 			MI2S_BCLK_RATE, SNDRV_PCM_STREAM_PLAYBACK);
 		snd_soc_dai_set_fmt(cpu_dai, fmt);
 		snd_soc_dai_set_fmt(codec_dai, codec_dai_fmt);
+		sm8250_codec_set_bclk(rtd, MI2S_BCLK_RATE);
 		break;
 	case SECONDARY_MI2S_RX:
 		codec_dai_fmt |= SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_I2S;
@@ -95,6 +131,7 @@ static int sm8250_snd_startup(struct snd_pcm_substream *substream)
 			MI2S_BCLK_RATE, SNDRV_PCM_STREAM_PLAYBACK);
 		snd_soc_dai_set_fmt(cpu_dai, fmt);
 		snd_soc_dai_set_fmt(codec_dai, codec_dai_fmt);
+		sm8250_codec_set_bclk(rtd, MI2S_BCLK_RATE);
 		break;
 	case TERTIARY_MI2S_RX:
 		codec_dai_fmt |= SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_I2S;
@@ -103,6 +140,7 @@ static int sm8250_snd_startup(struct snd_pcm_substream *substream)
 			MI2S_BCLK_RATE, SNDRV_PCM_STREAM_PLAYBACK);
 		snd_soc_dai_set_fmt(cpu_dai, fmt);
 		snd_soc_dai_set_fmt(codec_dai, codec_dai_fmt);
+		sm8250_codec_set_bclk(rtd, MI2S_BCLK_RATE);
 		break;
 	case QUINARY_MI2S_RX:
 		codec_dai_fmt |= SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_I2S;
@@ -111,6 +149,7 @@ static int sm8250_snd_startup(struct snd_pcm_substream *substream)
 			MI2S_BCLK_RATE, SNDRV_PCM_STREAM_PLAYBACK);
 		snd_soc_dai_set_fmt(cpu_dai, fmt);
 		snd_soc_dai_set_fmt(codec_dai, codec_dai_fmt);
+		sm8250_codec_set_bclk(rtd, MI2S_BCLK_RATE);
 		break;
 	default:
 		break;
