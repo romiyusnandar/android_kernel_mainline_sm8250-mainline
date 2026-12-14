@@ -614,10 +614,46 @@ static int ft8756_spi_probe(struct spi_device *spi)
 		return dev_err_probe(dev, ret,
 					 "Cannot get supplies: %d\n", ret);
 
+	/*
+	 * Power-cycle, do not just enable.
+	 *
+	 * This controller leaves its ROM bootloader only on a power
+	 * cycle; a reset does not take it out. Measured on this phone
+	 * through the vendor driver's own sysfs: once the chip answered
+	 * 0xEF from every register, `cat fts_hw_reset` (which resets the
+	 * line and waits) kept answering 0xEF however many times it ran,
+	 * and the chip came back to its real id -- 0xA3 = 0x56,
+	 * 0x9F = 0x52, firmware 0x1d -- only when the vendor's
+	 * suspend/resume path ran, which turns vdd and vddio off and
+	 * then on again.
+	 *
+	 * regulator_bulk_enable() alone cannot do that here: the rails
+	 * are already up when we probe, so it only takes a reference and
+	 * the chip never sees a power-on. Both rails have exactly one
+	 * consumer in the device tree (this node), so dropping our
+	 * reference really does drop them.
+	 *
+	 * The reset line is still held low at this point -- it was taken
+	 * with GPIOD_OUT_LOW above and nothing has released it yet --
+	 * which is where it belongs across a power cycle.
+	 */
+	for (int i = 0; i < FT8756_NUM_SUPPLIES; i++)
+		dev_info(dev, "supply %s was %s before probe\n",
+			 ts->supplies[i].supply,
+			 regulator_is_enabled(ts->supplies[i].consumer) ?
+				 "on" : "off");
+
 	ret = regulator_bulk_enable(FT8756_NUM_SUPPLIES, ts->supplies);
 	if (ret)
 		return ret;
 
+	regulator_bulk_disable(FT8756_NUM_SUPPLIES, ts->supplies);
+	/* Long enough for the rails to actually fall. */
+	msleep(30);
+
+	ret = regulator_bulk_enable(FT8756_NUM_SUPPLIES, ts->supplies);
+	if (ret)
+		return ret;
 
 	/* Delay for regulators to stabilize */
 	usleep_range(10000, 11000);
