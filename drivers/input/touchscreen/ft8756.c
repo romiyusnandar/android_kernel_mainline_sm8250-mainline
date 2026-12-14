@@ -72,6 +72,20 @@ static bool ft8756_debug_frames;
 module_param_named(debug, ft8756_debug_frames, bool, 0644);
 MODULE_PARM_DESC(debug, "dump raw SPI frames");
 
+/*
+ * ft8756.ignore_id=1: carry on when the chip answers with an id this
+ * driver does not know. The controller in this Redmi K40 answers the
+ * protocol correctly -- the frames are framed right and the CRC the
+ * chip computes over its own reply matches ours -- but reports 0xef
+ * from registers 0xA3 and 0x9F and a boot id of 0x56b2 rather than
+ * 0x8756. FocalTech parts share the point report format, so the rest
+ * of the driver may still fit. Off by default: a wrong guess here
+ * reads a foreign register map.
+ */
+static bool ft8756_ignore_id;
+module_param_named(ignore_id, ft8756_ignore_id, bool, 0644);
+MODULE_PARM_DESC(ignore_id, "probe even when the chip id is unknown");
+
 struct ft8756_abs_object {
 	u16 x;
 	u16 y;
@@ -539,8 +553,11 @@ static int ft8756_spi_probe(struct spi_device *spi)
 
 skip_regulators:
 	ret = ft8756_check_chip_id(ts);
-	if (ret)
-		return ret;
+	if (ret) {
+		if (!ft8756_ignore_id)
+			return ret;
+		dev_warn(dev, "unknown chip id, continuing (ft8756.ignore_id=1)\n");
+	}
 
 	ret = ft8756_input_dev_config(ts);
 	if (ret) {
