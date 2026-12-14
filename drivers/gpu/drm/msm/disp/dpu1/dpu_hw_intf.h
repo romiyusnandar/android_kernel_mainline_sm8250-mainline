@@ -64,6 +64,7 @@ struct dpu_hw_intf_cmd_mode_cfg {
  * @enable_timing: enable/disable timing engine
  * @get_status: returns if timing engine is enabled or not
  * @get_line_count: reads current vertical line counter
+ * @get_te_line_count: lines since the panel's last TE (command mode)
  * @bind_pingpong_blk: enable/disable the connection with pingpong which will
  *                     feed pixels to this interface
  * @setup_misr: enable/disable MISR
@@ -99,6 +100,8 @@ struct dpu_hw_intf_ops {
 	int (*collect_misr)(struct dpu_hw_intf *intf, u32 *misr_value);
 
 	// Tearcheck on INTF since DPU 5.0.0
+
+	u32 (*get_te_line_count)(struct dpu_hw_intf *intf);
 
 	int (*enable_tearcheck)(struct dpu_hw_intf *intf, struct dpu_hw_tear_check *cfg);
 

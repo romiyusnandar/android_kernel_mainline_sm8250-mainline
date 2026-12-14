@@ -303,6 +303,24 @@ static bool dpu_crtc_get_scanout_position(struct drm_crtc *crtc,
 
 	line = dpu_encoder_get_linecount(encoder);
 
+	if (etime)
+		*etime = ktime_get();
+
+	/* no position means no timestamp, not one taken at the time of asking */
+	if (line < 0)
+		return false;
+
+	*hpos = 0;
+
+	/*
+	 * A command mode panel has no porches: its counter is the tear check
+	 * one, lines since the panel's last TE, which is where vblank starts.
+	 */
+	if (dpu_encoder_get_intf_mode(encoder) == INTF_MODE_CMD) {
+		*vpos = line;
+		return true;
+	}
+
 	if (line < vactive_start)
 		line -= vactive_start;
 	else if (line > vactive_end)
@@ -311,10 +329,6 @@ static bool dpu_crtc_get_scanout_position(struct drm_crtc *crtc,
 		line -= vactive_start;
 
 	*vpos = line;
-	*hpos = 0;
-
-	if (etime)
-		*etime = ktime_get();
 
 	return true;
 }

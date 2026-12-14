@@ -523,9 +523,10 @@ static int dpu_encoder_phys_cmd_get_line_count(
 
 	if (phys_enc->has_intf_te) {
 		hw_intf = phys_enc->hw_intf;
-		if (!hw_intf || !hw_intf->ops.get_line_count)
+		/* INTF_LINE_COUNT is the video timing engine's: it stands still here */
+		if (!hw_intf || !hw_intf->ops.get_te_line_count)
 			return -EINVAL;
-		return hw_intf->ops.get_line_count(hw_intf);
+		return hw_intf->ops.get_te_line_count(hw_intf);
 	}
 
 	hw_pp = phys_enc->hw_pp;
