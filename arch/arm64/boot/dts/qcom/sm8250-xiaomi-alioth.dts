@@ -839,9 +839,6 @@
 		compatible = "xiaomi,alioth-ams667xx01";
 		reg = <0>;
 
-		/* 竖屏面板，Game Mode 要横屏显示 */
-		rotation = <90>;
-
 		pinctrl-0 = <&sde_dsi_active &sde_te_active_sleep>;
 		pinctrl-1 = <&sde_dsi_sleep &sde_te_active_sleep>;
 		pinctrl-names = "default", "sleep";
