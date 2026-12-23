@@ -1533,8 +1533,8 @@
 };
 
 &usb_1_dwc3 {
-	dr_mode = "otg";
-	usb-role-switch;
+	/* Force peripheral mode during initial bringup so ADB enumerates without TCPM */
+	dr_mode = "peripheral";
 	maximum-speed = "high-speed";
 	/* Remove USB3 phy */
 	phys = <&usb_1_hsphy>;
