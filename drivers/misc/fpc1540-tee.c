@@ -400,11 +400,20 @@ static int fpc_tee_rpmb_cb(void *buffer, size_t size, void *data)
 		hdr[1] = ret ? U32_MAX : 0;
 		hdr[2] = ret ? 0 : (u32)rsp_bytes;
 		hdr[3] = 20;
-		if (ret)
+		if (ret) {
 			dev_warn(fpc->dev, "rpmb read failed: frames=%u ret=%d\n",
 				 num_frames, ret);
-		else
+		} else {
+			struct rpmb_frame *rq = (struct rpmb_frame *)req_bounce;
+			struct rpmb_frame *rs = (struct rpmb_frame *)rsp_bounce;
+
+			dev_info(fpc->dev,
+				 "rpmb read: frames=%u off=%u req=0x%04x addr=0x%04x rsp=0x%04x res=0x%04x\n",
+				 num_frames, req_off, be16_to_cpu(rq->req_resp),
+				 be16_to_cpu(rq->addr), be16_to_cpu(rs->req_resp),
+				 be16_to_cpu(rs->result));
 			memcpy((u8 *)buffer + 20, rsp_bounce, rsp_bytes);
+		}
 
 		kfree(req_bounce);
 		kfree(rsp_bounce);
@@ -452,11 +461,18 @@ static int fpc_tee_rpmb_cb(void *buffer, size_t size, void *data)
 		hdr[1] = ret ? U32_MAX : 0;
 		hdr[2] = ret ? 0 : FPC_RPMB_FRAME_SIZE;
 		hdr[3] = 20;
-		if (ret)
+		if (ret) {
 			dev_warn(fpc->dev, "rpmb write failed: frames=%u rel_wr=%u ret=%d\n",
 				 num_frames, rel_wr, ret);
-		else
+		} else {
+			struct rpmb_frame *rs = (struct rpmb_frame *)rsp_bounce;
+
+			dev_info(fpc->dev,
+				 "rpmb write: frames=%u rel_wr=%u rsp=0x%04x res=0x%04x\n",
+				 num_frames, rel_wr, be16_to_cpu(rs->req_resp),
+				 be16_to_cpu(rs->result));
 			memcpy((u8 *)buffer + 20, rsp_bounce, FPC_RPMB_FRAME_SIZE);
+		}
 
 		kfree(req_bounce);
 		kfree(rsp_bounce);
