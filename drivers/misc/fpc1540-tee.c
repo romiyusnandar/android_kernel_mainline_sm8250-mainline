@@ -17,6 +17,7 @@
 #include <linux/platform_device.h>
 #include <linux/poll.h>
 #include <linux/regulator/consumer.h>
+#include <linux/rpmb.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
@@ -26,6 +27,13 @@
 
 #define FPC_TEE_MSG_SIZE	0x40
 #define FPC_TEE_MAX_BULK	SZ_256K
+#define FPC_RPMB_LISTENER_ID	0x2000
+#define FPC_RPMB_BUF_SIZE	0x6400
+#define FPC_RPMB_FRAME_SIZE	512
+#define FPC_RPMB_CMD_INIT	0x101
+#define FPC_RPMB_CMD_READ	0x102
+#define FPC_RPMB_CMD_WRITE	0x103
+#define FPC_RPMB_DEV_UFS	9
 
 struct fpc_tee {
 	struct device *dev;
@@ -34,6 +42,9 @@ struct fpc_tee {
 	struct gpio_desc *reset;
 	struct gpio_desc *irq_gpio;
 	struct qcom_tzmem_pool *pool;
+	struct rpmb_dev *rdev;
+	struct qcom_scm_qseecom_listener rpmb_listener;
+	void *rpmb_buf;
 	const char *ta_name;
 	const char *lib_name;
 	struct mutex lock;
@@ -43,6 +54,7 @@ struct fpc_tee {
 	bool loaded;
 	bool lib_loaded;
 	bool km_loaded;
+	bool rpmb_registered;
 	u64 bridge;
 	u32 app_id;
 	u32 km_app_id;
@@ -320,6 +332,173 @@ static int fpc_tee_ensure_km_loaded(struct fpc_tee *fpc)
 	return ret;
 }
 
+static int fpc_tee_rpmb_match(struct device *dev, const void *data)
+{
+	struct rpmb_dev *rdev = to_rpmb_dev(dev);
+
+	return rdev->descr.type == RPMB_TYPE_UFS;
+}
+
+static int fpc_tee_rpmb_cb(void *buffer, size_t size, void *data)
+{
+	struct fpc_tee *fpc = data;
+	struct rpmb_dev *rdev = fpc->rdev;
+	u32 *hdr = buffer;
+	u32 cmd_id = hdr[0];
+	u8 *req_bounce = NULL, *rsp_bounce = NULL;
+	int ret = 0;
+
+	if (!rdev || size < 40)
+		return -EINVAL;
+
+	switch (cmd_id) {
+	case FPC_RPMB_CMD_INIT: {
+		u32 version = hdr[1];
+		u32 cap = rdev->descr.capacity;
+		u32 rel_wr = rdev->descr.reliable_wr_count ? : 1;
+
+		memset(buffer, 0, 40);
+		hdr[0] = FPC_RPMB_CMD_INIT;
+		hdr[1] = (version == 1) ? 1 : 2;
+		hdr[2] = 0;
+		hdr[3] = cap;
+		hdr[4] = rel_wr;
+		if (version != 1)
+			hdr[5] = FPC_RPMB_DEV_UFS;
+		return 0;
+	}
+	case FPC_RPMB_CMD_READ: {
+		u32 num_frames = hdr[1];
+		u32 req_off = hdr[3];
+		size_t rsp_bytes = (size_t)num_frames * FPC_RPMB_FRAME_SIZE;
+
+		if (!num_frames || req_off > size - FPC_RPMB_FRAME_SIZE ||
+		    rsp_bytes > size - 20) {
+			hdr[1] = U32_MAX;
+			hdr[2] = 0;
+			hdr[3] = 20;
+			return 0;
+		}
+
+		req_bounce = kmalloc(FPC_RPMB_FRAME_SIZE, GFP_KERNEL);
+		rsp_bounce = kzalloc(rsp_bytes, GFP_KERNEL);
+		if (!req_bounce || !rsp_bounce) {
+			ret = -ENOMEM;
+		} else {
+			memcpy(req_bounce, (u8 *)buffer + req_off, FPC_RPMB_FRAME_SIZE);
+			ret = rpmb_route_frames(rdev, req_bounce, FPC_RPMB_FRAME_SIZE,
+						rsp_bounce, rsp_bytes);
+		}
+
+		hdr[0] = FPC_RPMB_CMD_READ;
+		hdr[1] = ret ? U32_MAX : 0;
+		hdr[2] = ret ? 0 : (u32)rsp_bytes;
+		hdr[3] = 20;
+		if (!ret)
+			memcpy((u8 *)buffer + 20, rsp_bounce, rsp_bytes);
+
+		kfree(req_bounce);
+		kfree(rsp_bounce);
+		return 0;
+	}
+	case FPC_RPMB_CMD_WRITE: {
+		u32 num_frames = hdr[1];
+		u32 req_off = hdr[3];
+		u32 rel_wr = hdr[5];
+		u32 done = 0;
+		size_t total_req = (size_t)num_frames * FPC_RPMB_FRAME_SIZE;
+
+		if (!num_frames || req_off > size - total_req ||
+		    size < 20 + FPC_RPMB_FRAME_SIZE) {
+			hdr[1] = U32_MAX;
+			hdr[2] = 0;
+			hdr[3] = 20;
+			return 0;
+		}
+
+		if (!rel_wr || rel_wr > num_frames)
+			rel_wr = num_frames;
+
+		req_bounce = kmalloc((size_t)rel_wr * FPC_RPMB_FRAME_SIZE, GFP_KERNEL);
+		rsp_bounce = kzalloc(FPC_RPMB_FRAME_SIZE, GFP_KERNEL);
+		if (!req_bounce || !rsp_bounce) {
+			ret = -ENOMEM;
+		} else {
+			while (done < num_frames) {
+				u32 chunk = min(rel_wr, num_frames - done);
+				size_t chunk_bytes = (size_t)chunk * FPC_RPMB_FRAME_SIZE;
+
+				memcpy(req_bounce,
+				       (u8 *)buffer + req_off + (size_t)done * FPC_RPMB_FRAME_SIZE,
+				       chunk_bytes);
+				ret = rpmb_route_frames(rdev, req_bounce, chunk_bytes,
+							rsp_bounce, FPC_RPMB_FRAME_SIZE);
+				if (ret)
+					break;
+				done += chunk;
+			}
+		}
+
+		hdr[0] = FPC_RPMB_CMD_WRITE;
+		hdr[1] = ret ? U32_MAX : 0;
+		hdr[2] = ret ? 0 : FPC_RPMB_FRAME_SIZE;
+		hdr[3] = 20;
+		if (!ret)
+			memcpy((u8 *)buffer + 20, rsp_bounce, FPC_RPMB_FRAME_SIZE);
+
+		kfree(req_bounce);
+		kfree(rsp_bounce);
+		return 0;
+	}
+	default:
+		dev_warn(fpc->dev, "rpmb listener: unsupported cmd 0x%x\n", cmd_id);
+		hdr[1] = U32_MAX;
+		hdr[2] = 0;
+		hdr[3] = 20;
+		return 0;
+	}
+}
+
+static void fpc_tee_ensure_rpmb_listener(struct fpc_tee *fpc)
+{
+	int ret;
+
+	if (fpc->rpmb_registered)
+		return;
+
+	if (!fpc->rdev) {
+		fpc->rdev = rpmb_dev_find_device(NULL, NULL, fpc_tee_rpmb_match);
+		if (!fpc->rdev) {
+			dev_warn_once(fpc->dev, "UFS RPMB device not available yet\n");
+			return;
+		}
+	}
+
+	if (!fpc->rpmb_buf) {
+		fpc->rpmb_buf = qcom_tzmem_alloc(fpc->pool, PAGE_ALIGN(FPC_RPMB_BUF_SIZE),
+						 GFP_KERNEL);
+		if (!fpc->rpmb_buf)
+			return;
+	}
+
+	memset(fpc->rpmb_buf, 0, PAGE_ALIGN(FPC_RPMB_BUF_SIZE));
+	fpc->rpmb_listener.id = FPC_RPMB_LISTENER_ID;
+	fpc->rpmb_listener.buffer = fpc->rpmb_buf;
+	fpc->rpmb_listener.size = FPC_RPMB_BUF_SIZE;
+	fpc->rpmb_listener.callback = fpc_tee_rpmb_cb;
+	fpc->rpmb_listener.data = fpc;
+
+	ret = qcom_scm_qseecom_listener_register(&fpc->rpmb_listener);
+	if (ret && ret != -EEXIST) {
+		dev_warn(fpc->dev, "failed to register QSEE RPMB listener: %d\n", ret);
+		return;
+	}
+
+	fpc->rpmb_registered = true;
+	dev_info(fpc->dev, "registered QSEE RPMB listener (cap=%u, rel_wr=%u)\n",
+		 fpc->rdev->descr.capacity, fpc->rdev->descr.reliable_wr_count);
+}
+
 static int fpc_tee_km_cmd(struct fpc_tee *fpc, struct fpc_tee_km_cmd __user *ucmd)
 {
 	struct fpc_tee_km_cmd cmd;
@@ -331,6 +510,8 @@ static int fpc_tee_km_cmd(struct fpc_tee *fpc, struct fpc_tee_km_cmd __user *ucm
 	if (!cmd.req_len || !cmd.rsp_len ||
 	    cmd.req_len > SZ_16K || cmd.rsp_len > SZ_16K)
 		return -EINVAL;
+
+	fpc_tee_ensure_rpmb_listener(fpc);
 
 	ret = fpc_tee_ensure_km_loaded(fpc);
 	if (ret)
@@ -564,6 +745,12 @@ static void fpc_tee_remove(struct platform_device *pdev)
 	struct fpc_tee *fpc = platform_get_drvdata(pdev);
 
 	misc_deregister(&fpc->misc);
+	if (fpc->rpmb_registered)
+		qcom_scm_qseecom_listener_unregister(&fpc->rpmb_listener);
+	if (fpc->rpmb_buf)
+		qcom_tzmem_free(fpc->rpmb_buf);
+	if (fpc->rdev)
+		rpmb_dev_put(fpc->rdev);
 	if (fpc->loaded)
 		qcom_scm_qseecom_app_shutdown(fpc->app_id);
 	fpc_tee_power(fpc, false);
