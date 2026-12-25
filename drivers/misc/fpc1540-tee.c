@@ -354,17 +354,23 @@ static int fpc_tee_rpmb_cb(void *buffer, size_t size, void *data)
 	switch (cmd_id) {
 	case FPC_RPMB_CMD_INIT: {
 		u32 version = hdr[1];
-		u32 cap = rdev->descr.capacity;
+		/*
+		 * Linux rpmb_descr.capacity is in 128 KiB units; QSEE UFS RPMB
+		 * init expects the total number of 512-byte sectors (cap << 8).
+		 */
+		u32 num_sectors = (u32)rdev->descr.capacity << 8;
 		u32 rel_wr = rdev->descr.reliable_wr_count ? : 1;
 
 		memset(buffer, 0, 40);
 		hdr[0] = FPC_RPMB_CMD_INIT;
 		hdr[1] = (version == 1) ? 1 : 2;
 		hdr[2] = 0;
-		hdr[3] = cap;
+		hdr[3] = num_sectors;
 		hdr[4] = rel_wr;
 		if (version != 1)
 			hdr[5] = FPC_RPMB_DEV_UFS;
+		dev_info(fpc->dev, "rpmb init: ver=%u sectors=%u rel_wr=%u\n",
+			 hdr[1], num_sectors, rel_wr);
 		return 0;
 	}
 	case FPC_RPMB_CMD_READ: {
@@ -394,7 +400,10 @@ static int fpc_tee_rpmb_cb(void *buffer, size_t size, void *data)
 		hdr[1] = ret ? U32_MAX : 0;
 		hdr[2] = ret ? 0 : (u32)rsp_bytes;
 		hdr[3] = 20;
-		if (!ret)
+		if (ret)
+			dev_warn(fpc->dev, "rpmb read failed: frames=%u ret=%d\n",
+				 num_frames, ret);
+		else
 			memcpy((u8 *)buffer + 20, rsp_bounce, rsp_bytes);
 
 		kfree(req_bounce);
@@ -443,7 +452,10 @@ static int fpc_tee_rpmb_cb(void *buffer, size_t size, void *data)
 		hdr[1] = ret ? U32_MAX : 0;
 		hdr[2] = ret ? 0 : FPC_RPMB_FRAME_SIZE;
 		hdr[3] = 20;
-		if (!ret)
+		if (ret)
+			dev_warn(fpc->dev, "rpmb write failed: frames=%u rel_wr=%u ret=%d\n",
+				 num_frames, rel_wr, ret);
+		else
 			memcpy((u8 *)buffer + 20, rsp_bounce, FPC_RPMB_FRAME_SIZE);
 
 		kfree(req_bounce);
