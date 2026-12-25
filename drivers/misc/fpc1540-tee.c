@@ -42,8 +42,10 @@ struct fpc_tee {
 	bool powered;
 	bool loaded;
 	bool lib_loaded;
+	bool km_loaded;
 	u64 bridge;
 	u32 app_id;
+	u32 km_app_id;
 };
 
 static irqreturn_t fpc_tee_irq(int irq, void *data)
@@ -291,6 +293,78 @@ out:
 	return ret;
 }
 
+static int fpc_tee_ensure_km_loaded(struct fpc_tee *fpc)
+{
+	static const char *const km_names[] = {
+		"keymaster64",
+		"keymaste",
+		"km4",
+	};
+	unsigned int i;
+	int ret = -ENOENT;
+
+	if (fpc->km_loaded)
+		return 0;
+
+	for (i = 0; i < ARRAY_SIZE(km_names); i++) {
+		ret = qcom_scm_qseecom_app_get_id(km_names[i], &fpc->km_app_id);
+		if (!ret) {
+			dev_info(fpc->dev, "found QSEE keymaster TA '%s' (id=%u)\n",
+				 km_names[i], fpc->km_app_id);
+			fpc->km_loaded = true;
+			return 0;
+		}
+	}
+
+	dev_err(fpc->dev, "failed to locate QSEE keymaster TA: %d\n", ret);
+	return ret;
+}
+
+static int fpc_tee_km_cmd(struct fpc_tee *fpc, struct fpc_tee_km_cmd __user *ucmd)
+{
+	struct fpc_tee_km_cmd cmd;
+	void *req = NULL, *rsp = NULL;
+	int ret;
+
+	if (copy_from_user(&cmd, ucmd, sizeof(cmd)))
+		return -EFAULT;
+	if (!cmd.req_len || !cmd.rsp_len ||
+	    cmd.req_len > SZ_16K || cmd.rsp_len > SZ_16K)
+		return -EINVAL;
+
+	ret = fpc_tee_ensure_km_loaded(fpc);
+	if (ret)
+		return ret;
+
+	req = qcom_tzmem_alloc(fpc->pool, PAGE_ALIGN(cmd.req_len), GFP_KERNEL);
+	rsp = qcom_tzmem_alloc(fpc->pool, PAGE_ALIGN(cmd.rsp_len), GFP_KERNEL);
+	if (!req || !rsp) {
+		ret = -ENOMEM;
+		goto out;
+	}
+
+	memset(req, 0, PAGE_ALIGN(cmd.req_len));
+	memset(rsp, 0, PAGE_ALIGN(cmd.rsp_len));
+	if (copy_from_user(req, u64_to_user_ptr(cmd.req), cmd.req_len)) {
+		ret = -EFAULT;
+		goto out;
+	}
+
+	ret = qcom_scm_qseecom_app_send(fpc->km_app_id, req, cmd.req_len,
+					rsp, cmd.rsp_len);
+	if (ret)
+		goto out;
+
+	if (copy_to_user(u64_to_user_ptr(cmd.rsp), rsp, cmd.rsp_len))
+		ret = -EFAULT;
+out:
+	if (req)
+		qcom_tzmem_free(req);
+	if (rsp)
+		qcom_tzmem_free(rsp);
+	return ret;
+}
+
 static struct fpc_tee *fpc_tee_from_file(struct file *file)
 {
 	return container_of(file->private_data, struct fpc_tee, misc);
@@ -332,6 +406,9 @@ static long fpc_tee_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 		atomic_set(&fpc->irq_events, fpc->irq_gpio &&
 			   gpiod_get_value_cansleep(fpc->irq_gpio) ? 1 : 0);
 		ret = 0;
+		break;
+	case FPC_TEE_IOC_KM_CMD:
+		ret = fpc_tee_km_cmd(fpc, (struct fpc_tee_km_cmd __user *)arg);
 		break;
 	default:
 		ret = -ENOTTY;
