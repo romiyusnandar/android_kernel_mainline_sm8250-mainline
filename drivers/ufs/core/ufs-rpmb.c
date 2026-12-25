@@ -30,6 +30,7 @@
 static const struct bus_type ufs_rpmb_bus_type = {
 	.name = "ufs_rpmb",
 };
+static bool ufs_rpmb_bus_registered;
 
 /* UFS RPMB device structure */
 struct ufs_rpmb_dev {
@@ -183,6 +184,15 @@ int ufs_rpmb_probe(struct ufs_hba *hba)
 		.route_frames = ufs_rpmb_route_frames,
 		.reliable_wr_count = hba->dev_info.rpmb_io_size,
 	};
+
+	if (!ufs_rpmb_bus_registered) {
+		ret = bus_register(&ufs_rpmb_bus_type);
+		if (ret) {
+			dev_err(hba->dev, "Failed to register ufs_rpmb bus: %d\n", ret);
+			return ret;
+		}
+		ufs_rpmb_bus_registered = true;
+	}
 
 	for (region = 0; region < ARRAY_SIZE(hba->dev_info.rpmb_region_size); region++) {
 		cap = hba->dev_info.rpmb_region_size[region];
