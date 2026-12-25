@@ -2162,7 +2162,7 @@ int qcom_scm_qseecom_listener_register(struct qcom_scm_qseecom_listener *listene
 		}
 	}
 	ret = qcom_scm_qseecom_listener_cmd(listener, 6);
-	if (ret == -EOPNOTSUPP)
+	if (ret == -EOPNOTSUPP || ret == -EINVAL)
 		ret = qcom_scm_qseecom_listener_cmd(listener, 1);
 	if (!ret)
 		list_add_tail(&entry->node, &qcom_scm_qseecom_listeners);
