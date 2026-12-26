@@ -1133,6 +1133,8 @@
 		try-power-role = "sink";
 		self-powered;
 
+		vbus-supply = <&pm8150b_vbus>;
+
 		op-sink-microwatt = <33000000>;
 
 		source-pdos = <PDO_FIXED(5000, 3000,
